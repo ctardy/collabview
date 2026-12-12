@@ -1356,3 +1356,159 @@ impl RuntimeSession for Hooked {
         self.inner.exec_control(kernel, code, timeout).await
     }
 }
+
+// ------------------------------------------------------------ réfuteur (lot C)
+
+/// Session qui délègue au faux runtime mais ne répond jamais à une lecture
+/// de `name` au-delà de l'octet `from` : simule une collecte interrompue
+/// (annulation, arrêt de l'application) au milieu d'un artefact.
+struct Stalled {
+    inner: Arc<dyn RuntimeSession>,
+    name: String,
+    from: u64,
+}
+
+#[async_trait]
+impl RuntimeSession for Stalled {
+    async fn list_dir(&self, path: &RemotePath) -> Result<Vec<RemoteEntry>, GatewayError> {
+        self.inner.list_dir(path).await
+    }
+    async fn read_range(
+        &self,
+        path: &RemotePath,
+        from: u64,
+        max: u64,
+    ) -> Result<Bytes, GatewayError> {
+        self.inner.read_range(path, from, max).await
+    }
+    async fn status(&self) -> Result<(), GatewayError> {
+        self.inner.status().await
+    }
+    async fn make_dir(&self, path: &RemotePath) -> Result<(), GatewayError> {
+        self.inner.make_dir(path).await
+    }
+    async fn upload(
+        &self,
+        path: &RemotePath,
+        src: Box<dyn UploadSource>,
+        progress: ProgressSink,
+    ) -> Result<(), GatewayError> {
+        self.inner.upload(path, src, progress).await
+    }
+    async fn download_range(
+        &self,
+        path: &RemotePath,
+        from: u64,
+        len: u64,
+        sink: &mut (dyn DownloadSink + Send),
+    ) -> Result<u64, GatewayError> {
+        if path.0.ends_with(self.name.as_str()) && from >= self.from {
+            std::future::pending::<()>().await;
+        }
+        self.inner.download_range(path, from, len, sink).await
+    }
+    async fn delete(&self, path: &RemotePath) -> Result<(), GatewayError> {
+        self.inner.delete(path).await
+    }
+    async fn create_kernel(&self) -> Result<KernelId, GatewayError> {
+        self.inner.create_kernel().await
+    }
+    async fn exec_control(
+        &self,
+        kernel: &KernelId,
+        code: &ControlSnippet,
+        timeout: Duration,
+    ) -> Result<ControlReply, GatewayError> {
+        self.inner.exec_control(kernel, code, timeout).await
+    }
+}
+
+/// Réfuteur, EXF-ART-004 : le nom `.<run_id>.part` est admis par la liste
+/// blanche et l'identifiant du run est connu du code distant (dossier
+/// `runs/<run_id>/`). Le journal complet (EXF-ART-006) ne doit jamais
+/// tronquer ni déplacer l'artefact vérifié qui porte ce nom.
+#[tokio::test(flavor = "multi_thread")]
+async fn exf_art_004_output_log_part_never_clobbers_a_verified_artifact() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    let name = format!(".{}.part", p.run.as_str());
+    remote.put_out(&p.run, &name, b"artefact");
+    remote.manifest(&p.run, &[(name.as_str(), 8, sha(b"artefact"))]);
+    remote.put(&p.run, "output.log", b"journal");
+    let store = w.open_store().await;
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    let report = collect::collect(&*remote.session, &store, &target)
+        .await
+        .unwrap();
+    let a = &report.artifacts[0];
+    assert_eq!(a.state, ArtifactState::Verified);
+    let local = PathBuf::from(a.local_path.clone().unwrap());
+    let log = collect::download_output_log(&*remote.session, &target, 7).await;
+    assert_eq!(
+        std::fs::read(&local).ok().as_deref(),
+        Some(&b"artefact"[..]),
+        "artefact vérifié écrasé par le journal ({log:?})"
+    );
+    World::close(store).await;
+}
+
+/// Réfuteur, EXF-ART-001 et ENF-RES-005 : collecte interrompue au milieu
+/// d'un artefact (tâche abandonnée) → aucun fichier laissé sous le nom
+/// final (réservation vide) ni `.part` partiel, non marqué, de contenu
+/// distant.
+#[tokio::test(flavor = "multi_thread")]
+async fn exf_art_001_interrupted_collection_leaves_no_reserved_or_part_file() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    let big = vec![7u8; 8 * 1024 * 1024 + 10];
+    remote.put_out(&p.run, "x.bin", &big);
+    remote.manifest(&p.run, &[("x.bin", big.len() as u64, sha(&big))]);
+    let stalled = Stalled {
+        inner: Arc::clone(&remote.session),
+        name: "x.bin".to_owned(),
+        from: 8 * 1024 * 1024,
+    };
+    let store = w.open_store().await;
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    let cut = tokio::time::timeout(
+        Duration::from_secs(2),
+        collect::collect(&stalled, &store, &target),
+    )
+    .await;
+    assert!(cut.is_err(), "la collecte devait rester bloquée");
+    World::close(store).await;
+    let left = tree(&p.output_dir.join(p.run.as_str()));
+    assert!(left.is_empty(), "fichiers laissés : {left:?}");
+}
+
+/// Réfuteur, EXF-ART-001 : un manifeste hostile dont une taille dépasse
+/// l'entier SQLite (2^63) doit donner un verdict au run, jamais une erreur
+/// de base qui le laisse `collecting` sans issue.
+#[tokio::test(flavor = "multi_thread")]
+async fn exf_art_001_manifest_size_beyond_sql_range_still_gives_a_verdict() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    remote.put_out(&p.run, "a.stl", b"AAA");
+    remote.manifest(&p.run, &[("a.stl", 1u64 << 63, sha(b"AAA"))]);
+    let app = w.launch();
+    let got = app
+        .svc
+        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .await
+        .unwrap();
+    assert!(
+        matches!(got.failure_reason(), Ok(Some(_))),
+        "aucun verdict : {:?}",
+        got.outcome
+    );
+    shut(app).await;
+}
