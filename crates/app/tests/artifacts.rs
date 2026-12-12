@@ -1512,3 +1512,46 @@ async fn exf_art_001_manifest_size_beyond_sql_range_still_gives_a_verdict() {
     );
     shut(app).await;
 }
+
+/// Réfuteur, EXF-DAT-004 et EXF-ART-003 : fichier distant **plus long** que
+/// la taille annoncée, ses premiers octets conformes au manifeste →
+/// `corrupt` ; artefact à 4 niveaux de dossiers → listé et vérifié (la
+/// profondeur de 16 est admise ; tue la mutation « liste de `out/` limitée
+/// à 2 niveaux », qui survivait).
+#[tokio::test(flavor = "multi_thread")]
+async fn exf_dat_004_longer_remote_file_is_corrupt_and_deep_artifact_is_listed() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    remote.put_out(&p.run, "long.stl", b"AAAB");
+    remote.put_out(&p.run, "a/b/c/d.txt", b"DDD");
+    remote.manifest(
+        &p.run,
+        &[
+            ("long.stl", 3, sha(b"AAA")),
+            ("a/b/c/d.txt", 3, sha(b"DDD")),
+        ],
+    );
+    let store = w.open_store().await;
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    let report = collect::collect(&*remote.session, &store, &target)
+        .await
+        .unwrap();
+    let states: Vec<(&str, ArtifactState)> = report
+        .artifacts
+        .iter()
+        .map(|a| (a.remote_path.as_str(), a.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("a/b/c/d.txt", ArtifactState::Verified),
+            ("long.stl", ArtifactState::Corrupt),
+        ]
+    );
+    assert!(report.unlisted.is_empty(), "{:?}", report.unlisted);
+    World::close(store).await;
+}
