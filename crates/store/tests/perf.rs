@@ -76,7 +76,7 @@ fn enf_perf_011_store_open_new_and_reopen_measured() {
         let (store, report) = open(dir.path(), &clock);
         fresh.push(ms(t.elapsed()));
         // La mesure porte bien sur une création avec migrations.
-        assert_eq!(report.main_migrations, vec![1], "base neuve attendue");
+        assert_eq!(report.main_migrations, vec![1, 2], "base neuve attendue");
         assert_eq!(report.outputs_migrations, vec![1]);
         store.close().unwrap();
         let t = Instant::now();

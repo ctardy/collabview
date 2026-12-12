@@ -420,3 +420,35 @@ fn exf_rtm_011_burst_threshold_has_defaults_and_bounds() {
         config::load(&path, no_env()).unwrap_or_else(|e| panic!("{content} : {e}"));
     }
 }
+
+/// EXF-COL-012 (décision du 2026-12-12) : `runs.max_input_file_gib` borné
+/// de 1 à 1024 Gio, défaut 4 ; hors bornes → `CONFIG_INVALID` qui nomme la
+/// clé (0 refuserait tout fichier non vide).
+#[test]
+fn partial_col_012_max_input_file_gib_has_default_and_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let loaded = config::load(&path, no_env()).unwrap();
+    assert_eq!(loaded.config.runs.max_input_file_gib, 4);
+    for content in [
+        "[runs]\nmax_input_file_gib = 0\n",
+        "[runs]\nmax_input_file_gib = 1025\n",
+    ] {
+        let err = expect_err(content);
+        assert_eq!(err.code(), "CONFIG_INVALID", "{content}");
+        match err {
+            ConfigError::InvalidValue { key, .. } => {
+                assert_eq!(key, "runs.max_input_file_gib", "{content}");
+            }
+            other => panic!("{content} : {other:?}"),
+        }
+    }
+    for content in [
+        "[runs]\nmax_input_file_gib = 1\n",
+        "[runs]\nmax_input_file_gib = 1024\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, content);
+        config::load(&path, no_env()).unwrap_or_else(|e| panic!("{content} : {e}"));
+    }
+}

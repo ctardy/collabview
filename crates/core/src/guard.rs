@@ -82,11 +82,15 @@ pub enum GuardEventKind {
     CountdownStarted,
     /// Compte à rebours annulé.
     CountdownCancelled,
+    /// Nettoyage distant en échec : `in/` ou `out/` d'un run d'un projet
+    /// `sensitive` non supprimés sur le runtime (ENF-PRIV-003, décision
+    /// du 2026-12-12) ; détail : `run_id`, `error`.
+    RemoteCleanupFailed,
 }
 
 impl GuardEventKind {
     /// Toutes les valeurs (liste fermée de 06 §4).
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Reclassified,
         Self::CapNotApplicable,
         Self::GuardsBlind,
@@ -100,6 +104,7 @@ impl GuardEventKind {
         Self::PreventiveStop,
         Self::CountdownStarted,
         Self::CountdownCancelled,
+        Self::RemoteCleanupFailed,
     ];
 
     /// Valeur lue ; `None` hors de la liste fermée.
@@ -125,13 +130,14 @@ impl GuardEventKind {
             Self::PreventiveStop => "preventive_stop",
             Self::CountdownStarted => "countdown_started",
             Self::CountdownCancelled => "countdown_cancelled",
+            Self::RemoteCleanupFailed => "remote_cleanup_failed",
         }
     }
 }
 
 /// Clés des valeurs mesurées d'un `GuardEvent` (`detail_json`, liste
 /// fermée de 06 §4).
-pub const DETAIL_KEYS: [&str; 14] = [
+pub const DETAIL_KEYS: [&str; 15] = [
     "idle_minutes",
     "threshold",
     "used_cu",
@@ -146,6 +152,7 @@ pub const DETAIL_KEYS: [&str; 14] = [
     "error",
     "origin",
     "from",
+    "run_id",
 ];
 
 /// Clé de détail lue (`detail_json`) ; `None` hors de [`DETAIL_KEYS`].

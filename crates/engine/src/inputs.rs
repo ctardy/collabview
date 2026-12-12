@@ -16,6 +16,20 @@ use sha2::{Digest as _, Sha256};
 /// Taille de lecture.
 const CHUNK: usize = 1 << 20;
 
+/// Bornes de `runs.max_input_file_gib`, en Gio (EXF-COL-012, décision du
+/// 2026-12-12) : hors bornes, la configuration est refusée
+/// (`CONFIG_INVALID`).
+pub const MAX_INPUT_FILE_GIB_BOUNDS: (u32, u32) = (1, 1024);
+
+/// Taille maximale d'un fichier d'entrée, en octets, depuis
+/// `runs.max_input_file_gib` (EXF-COL-012 ; défaut 4 Gio, décision du
+/// 2026-12-12, à revoir après l'essai réel EXF-VAL-008). Jamais de
+/// dépassement de capacité : `u32` Gio tient dans `u64` octets.
+#[must_use]
+pub fn max_input_bytes(max_input_file_gib: u32) -> u64 {
+    u64::from(max_input_file_gib) << 30
+}
+
 /// Empreinte d'un fichier : taille et SHA-256 en hexadécimal minuscule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fingerprint {
@@ -27,8 +41,9 @@ pub struct Fingerprint {
 
 /// Lit `path` en entier, en flux (blocs de 1 Mio, jamais le fichier entier
 /// en mémoire), et calcule son empreinte. Seuls les fichiers ordinaires
-/// sont admis (un dossier est refusé). Aucune taille maximale n'est fixée
-/// par la spécification (07 EXF-PRJ-005, 11) : point signalé, non inventé.
+/// sont admis (un dossier est refusé). La taille maximale
+/// (`runs.max_input_file_gib`, EXF-COL-012) est contrôlée au lancement,
+/// par [`verify`], avant tout envoi : pas à l'ajout de la référence.
 ///
 /// # Errors
 /// Erreur du système de fichiers ; `InvalidInput` si ce n'est pas un
@@ -86,16 +101,27 @@ pub enum InputCheckError {
     /// Lecture impossible (droits, verrou) : jamais prise pour un succès.
     #[error("fichier d'entrée illisible : {0}")]
     Unreadable(String),
+    /// Fichier plus gros que `runs.max_input_file_gib` (EXF-COL-012,
+    /// `INPUT_TOO_LARGE`) : refusé avant tout envoi.
+    #[error("fichier d'entrée de {size_bytes} octets, au-delà de la limite de {max_bytes} octets")]
+    TooLarge {
+        /// Taille constatée.
+        size_bytes: u64,
+        /// Limite (`runs.max_input_file_gib`, en octets).
+        max_bytes: u64,
+    },
 }
 
-/// Recontrôle `path` contre sa référence : la taille d'abord, sans lire
-/// le fichier (taille différente → `Modified` sans lecture), puis le
+/// Recontrôle `path` contre sa référence : la limite de taille d'abord,
+/// sans lire le fichier (au-delà de `max_bytes` → `TooLarge`, EXF-COL-012,
+/// avant toute requête au runtime), puis la taille de référence, sans lire
+/// non plus (taille différente → `Modified`), puis le
 /// SHA-256, en flux et **borné** à la taille de référence plus un octet (un
 /// fichier qui grandit pendant la lecture ne fait pas lire au-delà).
 ///
 /// # Errors
-/// [`InputCheckError`] : modifié, absent ou illisible.
-pub fn verify(path: &Path, expected: &Fingerprint) -> Result<(), InputCheckError> {
+/// [`InputCheckError`] : trop gros, modifié, absent ou illisible.
+pub fn verify(path: &Path, expected: &Fingerprint, max_bytes: u64) -> Result<(), InputCheckError> {
     let unreadable = |e: io::Error| {
         if e.kind() == io::ErrorKind::NotFound {
             InputCheckError::Missing
@@ -104,7 +130,7 @@ pub fn verify(path: &Path, expected: &Fingerprint) -> Result<(), InputCheckError
         }
     };
     let (file, len) = open_regular(path).map_err(unreadable)?;
-    verify_stream(file, len, expected)
+    verify_stream(file, len, expected, max_bytes)
 }
 
 /// Recontrôle d'un contenu de taille annoncée `len` (voir [`verify`]).
@@ -112,7 +138,14 @@ fn verify_stream(
     reader: impl Read,
     len: u64,
     expected: &Fingerprint,
+    max_bytes: u64,
 ) -> Result<(), InputCheckError> {
+    if len > max_bytes {
+        return Err(InputCheckError::TooLarge {
+            size_bytes: len,
+            max_bytes,
+        });
+    }
     if len != expected.size_bytes {
         return Err(InputCheckError::Modified);
     }
@@ -139,12 +172,18 @@ mod tests {
             reference.sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_eq!(verify(&path, &reference), Ok(()));
+        assert_eq!(verify(&path, &reference, u64::MAX), Ok(()));
         // Même taille, contenu différent : l'empreinte tranche.
         std::fs::write(&path, b"abd").unwrap();
-        assert_eq!(verify(&path, &reference), Err(InputCheckError::Modified));
+        assert_eq!(
+            verify(&path, &reference, u64::MAX),
+            Err(InputCheckError::Modified)
+        );
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(verify(&path, &reference), Err(InputCheckError::Missing));
+        assert_eq!(
+            verify(&path, &reference, u64::MAX),
+            Err(InputCheckError::Missing)
+        );
     }
 
     /// Lecteur qui échoue à toute lecture, ou après `limit` octets.
@@ -177,7 +216,7 @@ mod tests {
             served: 0,
         };
         assert_eq!(
-            verify_stream(never, 4, &reference),
+            verify_stream(never, 4, &reference, u64::MAX),
             Err(InputCheckError::Modified)
         );
     }
@@ -195,9 +234,69 @@ mod tests {
             served: 0,
         };
         assert_eq!(
-            verify_stream(growing, 3, &reference),
+            verify_stream(growing, 3, &reference, u64::MAX),
             Err(InputCheckError::Modified)
         );
+    }
+
+    /// EXF-COL-012 (partie pure) : fichier de 4 Gio + 1 octet avec le
+    /// défaut → refus `TooLarge` (`INPUT_TOO_LARGE`) sans lire un octet,
+    /// donc avant toute requête au runtime ; 4 Gio pile reste admis par
+    /// la borne (la suite du contrôle s'applique).
+    #[test]
+    fn partial_col_012_input_over_default_max_refused_without_reading() {
+        let default = crate::config::default_config()
+            .unwrap()
+            .runs
+            .max_input_file_gib;
+        let max = max_input_bytes(default);
+        assert_eq!(max, 4 * 1024 * 1024 * 1024);
+        let len = max + 1;
+        let reference = Fingerprint {
+            size_bytes: len,
+            sha256: "0".repeat(64),
+        };
+        let never = Guarded {
+            limit: 0,
+            served: 0,
+        };
+        assert_eq!(
+            verify_stream(never, len, &reference, max),
+            Err(InputCheckError::TooLarge {
+                size_bytes: len,
+                max_bytes: max
+            })
+        );
+        // À la borne : pas de refus pour la taille (lecture lancée, ici en
+        // échec : `Unreadable`, jamais un succès).
+        let at_max = Fingerprint {
+            size_bytes: max,
+            sha256: "0".repeat(64),
+        };
+        let never = Guarded {
+            limit: 0,
+            served: 0,
+        };
+        assert!(matches!(
+            verify_stream(never, max, &at_max, max),
+            Err(InputCheckError::Unreadable(_))
+        ));
+        // Le dépassement l'emporte sur une taille différente de la
+        // référence : le motif rendu est la borne.
+        let never = Guarded {
+            limit: 0,
+            served: 0,
+        };
+        assert!(matches!(
+            verify_stream(never, len, &at_max, max),
+            Err(InputCheckError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn max_input_bytes_never_overflows() {
+        assert_eq!(max_input_bytes(1), 1 << 30);
+        assert_eq!(max_input_bytes(u32::MAX), u64::from(u32::MAX) << 30);
     }
 
     #[test]

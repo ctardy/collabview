@@ -50,6 +50,7 @@ use tokio::task::JoinHandle;
 
 use crate::clock::SimClock;
 use crate::contract::pinned;
+use crate::exec::{ExecHandler, ExecOutcome, ExecRequest, RuntimeFiles, SharedExecHandler};
 use crate::jupyter_contract::{JupyterRoute, observed};
 
 /// Jeton OAuth accepté par défaut.
@@ -229,6 +230,29 @@ struct FakeRuntime {
     dirs: BTreeSet<String>,
 }
 
+impl RuntimeFiles for FakeRuntime {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.files.get(path).cloned()
+    }
+
+    fn write(&mut self, path: &str, content: &[u8]) {
+        let segs: Vec<&str> = path.split('/').collect();
+        let mut parent = String::new();
+        for seg in segs.iter().take(segs.len().saturating_sub(1)) {
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(seg);
+            self.dirs.insert(parent.clone());
+        }
+        self.files.insert(path.to_owned(), content.to_vec());
+    }
+
+    fn remove(&mut self, path: &str) -> bool {
+        self.files.remove(path).is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 enum OpOutcome {
     Runtime,
@@ -281,6 +305,8 @@ struct State {
     /// absent du contrat épinglé (pagination non prévue), pour vérifier
     /// le refus explicite du client.
     list_next_page_token: Option<String>,
+    /// Exécution simulée des extraits de contrôle (jalon 5, lot A0).
+    exec_handler: Option<SharedExecHandler>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -365,6 +391,7 @@ impl FakeColab {
             max_in_flight_rest: 0,
             port: addr.port(),
             list_next_page_token: None,
+            exec_handler: None,
         }));
         let shared = state.clone();
         let task = tokio::spawn(async move {
@@ -609,6 +636,30 @@ impl FakeColab {
             }
             rt.files.insert(path.to_owned(), content.to_vec());
         }
+    }
+
+    /// Branche l'exécution simulée des extraits de contrôle (jalon 5,
+    /// lot A0) : chaque `execute_request` reçu par le faux noyau passera
+    /// par `handler` ([`FakeColab::run_exec`]).
+    pub fn set_exec_handler(&self, handler: Arc<dyn ExecHandler>) {
+        lock(&self.state).exec_handler = Some(SharedExecHandler(handler));
+    }
+
+    /// Exécute `code` sur `runtime_id` par le gestionnaire branché, sur les
+    /// fichiers de ce runtime : point d'appel du faux noyau (lot A).
+    /// `None` : aucun gestionnaire branché, ou runtime inconnu ; le faux
+    /// noyau le refuse alors explicitement (jamais une réponse simulée).
+    #[must_use]
+    pub fn run_exec(&self, runtime_id: &str, kernel_id: &str, code: &str) -> Option<ExecOutcome> {
+        let mut s = lock(&self.state);
+        let handler = s.exec_handler.clone()?;
+        let rt = s.runtimes.get_mut(runtime_id)?;
+        let req = ExecRequest {
+            runtime_id,
+            kernel_id,
+            code,
+        };
+        Some(handler.0.execute(&req, rt))
     }
 
     /// Le runtime existe-t-il encore ?

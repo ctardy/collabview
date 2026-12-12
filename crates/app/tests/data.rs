@@ -318,7 +318,10 @@ async fn new_run(store: &Storage, f: &Fixture) -> Run {
             prompt_id: f.prompt.id.clone(),
             prompt_version: 1,
             runtime_id: f.runtime.clone(),
+            kind: collabview_core::repo::RunKind::Main,
+            executor: None,
             params_json: "{}".to_owned(),
+            inputs: Vec::new(),
         },
     )
     .await

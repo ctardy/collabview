@@ -174,15 +174,25 @@ fn volumes_view(v: collabview_core::repo::ProjectVolumes) -> ProjectVolumesView 
     }
 }
 
-/// `INPUT_CHANGED` d'un recontrôle en échec (EXF-PRJ-005), avec
-/// l'identifiant de la référence et la raison (`modified`, `missing`,
-/// `unreadable`), jamais le chemin.
+/// Erreur d'un recontrôle en échec, jamais avec le chemin : `INPUT_CHANGED`
+/// (EXF-PRJ-005) avec l'identifiant de la référence et la raison
+/// (`modified`, `missing`, `unreadable`) ; `INPUT_TOO_LARGE` (EXF-COL-012)
+/// avec l'identifiant, la taille et la limite.
 #[must_use]
 pub fn input_changed(e: &InputCheckError, file_id: &str, cid: &str) -> AppError {
     let reason = match e {
         InputCheckError::Modified => "modified",
         InputCheckError::Missing => "missing",
         InputCheckError::Unreadable(_) => "unreadable",
+        InputCheckError::TooLarge {
+            size_bytes,
+            max_bytes,
+        } => {
+            return AppError::new(ErrorCode::InputTooLarge, ErrorKind::UserAction, cid)
+                .with_param("project_file_id", file_id)
+                .with_param("size_bytes", &size_bytes.to_string())
+                .with_param("max_bytes", &max_bytes.to_string());
+        }
     };
     AppError::new(ErrorCode::InputChanged, ErrorKind::UserAction, cid)
         .with_param("project_file_id", file_id)
@@ -694,13 +704,19 @@ impl AppServices {
     }
 
     /// Recontrôle des fichiers d'entrée d'un projet avant un run
-    /// (EXF-PRJ-005) : premier écart → `INPUT_CHANGED`. Appelé par le
+    /// (EXF-PRJ-005) : premier écart → `INPUT_CHANGED`, fichier au-delà de
+    /// `runs.max_input_file_gib` → `INPUT_TOO_LARGE` (EXF-COL-012, sans
+    /// lecture). Appelé par le
     /// lancement d'un run (jalon 5).
     ///
     /// # Errors
-    /// `INPUT_CHANGED`, `INVALID_INPUT`, `NOT_FOUND`, erreurs de la base.
+    /// `INPUT_CHANGED`, `INPUT_TOO_LARGE`, `INVALID_INPUT`, `NOT_FOUND`,
+    /// configuration invalide, erreurs de la base.
     pub async fn check_input_files(&self, project: &str, cid: &str) -> Result<(), AppError> {
         let id = project_id(project, cid)?;
+        let max_bytes = collabview_engine::inputs::max_input_bytes(
+            self.valid_config(cid)?.config.runs.max_input_file_gib,
+        );
         let store = self.store(cid).await?;
         let files = store
             .list_files(&id)
@@ -712,12 +728,13 @@ impl AppServices {
                 size_bytes: f.size_bytes,
                 sha256: f.sha256.clone(),
             };
-            let checked =
-                tokio::task::spawn_blocking(move || crate::blocking::verify(&path, &expected))
-                    .await
-                    .map_err(|e| super::join_error(&e, cid))?;
+            let checked = tokio::task::spawn_blocking(move || {
+                crate::blocking::verify(&path, &expected, max_bytes)
+            })
+            .await
+            .map_err(|e| super::join_error(&e, cid))?;
             if let Err(e) = checked {
-                tracing::warn!(request_id = cid, project_file_id = f.id.as_str(), detail = %e, "fichier d'entrée modifié : lancement bloqué");
+                tracing::warn!(request_id = cid, project_file_id = f.id.as_str(), detail = %e, "fichier d'entrée refusé : lancement bloqué");
                 return Err(input_changed(&e, f.id.as_str(), cid));
             }
         }
@@ -983,5 +1000,34 @@ impl AppServices {
                 })
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EXF-COL-012 (partie application) : un dépassement de
+    /// `runs.max_input_file_gib` devient `INPUT_TOO_LARGE`, avec
+    /// l'identifiant de la référence, la taille et la limite, jamais le
+    /// chemin. Le refus avant toute requête au runtime est prouvé au
+    /// lancement (lot B).
+    #[test]
+    fn partial_col_012_too_large_input_is_input_too_large() {
+        let max = collabview_engine::inputs::max_input_bytes(4);
+        let e = input_changed(
+            &InputCheckError::TooLarge {
+                size_bytes: max + 1,
+                max_bytes: max,
+            },
+            "01kc0000000000000000000003",
+            "r",
+        );
+        assert_eq!(e.code, ErrorCode::InputTooLarge);
+        assert_eq!(e.kind, ErrorKind::UserAction.into());
+        assert_eq!(e.params["project_file_id"], "01kc0000000000000000000003");
+        assert_eq!(e.params["size_bytes"], "4294967297");
+        assert_eq!(e.params["max_bytes"], "4294967296");
+        assert!(!e.params.contains_key("reason"));
     }
 }

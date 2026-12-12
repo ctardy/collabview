@@ -425,7 +425,7 @@ impl Storage {
 
     /// [`Storage::open`] avec une liste de migrations de la base
     /// principale : seuls les tests en passent une autre
-    /// (`migrate::MAIN_WITH_TEST_V2`, `cfg(test)`).
+    /// (`migrate::MAIN_V1`, `cfg(test)`).
     fn open_with(
         data_dir: &Path,
         clock: Arc<dyn Clock>,
@@ -1167,7 +1167,7 @@ fn delete_chunks(c: &mut Connection, ids: &[String]) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrate::MAIN_WITH_TEST_V2;
+    use crate::migrate::MAIN_V1;
     use collabview_testkit::clock::SimClock;
 
     fn clock() -> SimClock {
@@ -1179,7 +1179,7 @@ mod tests {
     /// dans toutes les tables reliées.
     fn base_v1_with_data(dir: &Path, clock: &SimClock) {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
-        let (store, report) = Storage::open(dir, c).unwrap();
+        let (store, report) = Storage::open_with(dir, c, MAIN_V1).unwrap();
         assert_eq!(report.main_migrations, vec![1]);
         store.close().unwrap();
         let c = Connection::open(dir.join(MAIN_FILE)).unwrap();
@@ -1198,9 +1198,10 @@ mod tests {
         .unwrap();
     }
 
+    /// Ouverture par l'application : migration 0002 réelle.
     fn open_v2(dir: &Path, clock: &SimClock) -> (Storage, OpenReport) {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
-        Storage::open_with(dir, c, MAIN_WITH_TEST_V2).unwrap()
+        Storage::open(dir, c).unwrap()
     }
 
     fn count(c: &Connection, sql: &str) -> i64 {
@@ -1223,7 +1224,7 @@ mod tests {
             }
             let c: Arc<dyn Clock> = Arc::new(clock.clone());
             let (store, report) = Storage::open(dir.path(), c).unwrap();
-            assert_eq!(report.main_migrations, vec![1]);
+            assert_eq!(report.main_migrations, vec![1, 2]);
             assert!(report.backup.is_none(), "base neuve : aucune sauvegarde");
             store.close().unwrap();
             assert!(!dir.path().join(BACKUP_DIR).exists());
@@ -1284,7 +1285,7 @@ mod tests {
         let err = prepare(
             &dir.path().join(MAIN_FILE),
             MAIN_FILE,
-            MAIN_WITH_TEST_V2,
+            MAIN,
             Some(&backups),
             clock.now(),
         )
@@ -1308,7 +1309,7 @@ mod tests {
         // Un fichier occupe le nom du dossier : création impossible.
         std::fs::write(dir.path().join(BACKUP_DIR), b"fichier").unwrap();
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
-        let err = Storage::open_with(dir.path(), c, MAIN_WITH_TEST_V2)
+        let err = Storage::open(dir.path(), c)
             .err()
             .expect("migration refusée");
         assert!(matches!(err, StoreError::Io { .. }), "{err:?}");
@@ -1393,10 +1394,16 @@ mod tests {
         let check: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
         assert_eq!(check, "ok");
         drop(c);
-        // L'application rouvre normalement la base en version 1.
-        let c: Arc<dyn Clock> = Arc::new(clock());
+        // L'application rouvre normalement la base restée en version 1 et
+        // applique la migration 0002 réelle. Relance une seconde plus tard :
+        // la sauvegarde `pre-migration` laissée par l'enfant tué porte
+        // l'horodatage de l'enfant, et une sauvegarde existante n'est
+        // jamais écrasée (EXF-DAT-011).
+        let later = clock();
+        later.advance(Duration::from_secs(1));
+        let c: Arc<dyn Clock> = Arc::new(later);
         let (store, report) = Storage::open(dir.path(), c).unwrap();
-        assert!(report.main_migrations.is_empty());
+        assert_eq!(report.main_migrations, vec![2]);
         store.close().unwrap();
     }
 
@@ -1419,35 +1426,247 @@ mod tests {
         assert!(!orphan.exists(), "nettoyé à l'ouverture");
     }
 
+    /// Lignes de la base v1 remplie, au-delà de [`base_v1_with_data`] :
+    /// une ligne dans chaque table de 0001, et trois `GuardEvent` dont
+    /// l'ordre d'écriture (rowid) diffère de l'ordre des identifiants.
+    fn fill_rest_of_v1(dir: &Path) {
+        let c = Connection::open(dir.join(MAIN_FILE)).unwrap();
+        c.execute_batch(
+            "INSERT INTO project_file (id, project_id, local_path, size_bytes, sha256, added_at)
+               VALUES ('01kc0000000000000000000003', '01kc0000000000000000000000', 'entree.jpg', 3,
+                       'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', '2026-12-10T08:00:00.000Z');
+             INSERT INTO setup_status (runtime_id, prompt_id, prompt_version, params_sha256, run_id, state)
+               VALUES ('cv-abcdefgh-01kc0000000000000000000000', '01kc0000000000000000000001', 1, 'e3b0', '01kc0000000000000000000002', 'succeeded');
+             INSERT INTO artifact (id, run_id, remote_path, local_path, size_bytes, sha256, remote_sha256, state)
+               VALUES ('01kc0000000000000000000004', '01kc0000000000000000000002', 'out/a.stl', 'a.stl', 3, NULL, NULL, 'listed');
+             INSERT INTO usage_sample (id, taken_at, balance_cu, source)
+               VALUES ('01kc0000000000000000000005', '2026-12-10T08:00:00.000Z', 100.0, 'manual');
+             INSERT INTO pending_output_purge (run_id, queued_at)
+               VALUES ('01kc0000000000000000000009', '2026-12-10T08:00:00.000Z');
+             INSERT INTO guard_event (id, at, runtime_id, kind, detail_json)
+               VALUES ('01kc000000000000000000000z', '2026-12-10T08:00:00.000Z', NULL, 'stop_failed', '{\"error\":\"e\"}');
+             INSERT INTO guard_event (id, at, runtime_id, kind, detail_json)
+               VALUES ('01kc0000000000000000000001', '2026-12-10T08:00:01.000Z', NULL, 'emergency', '{}');
+             INSERT INTO guard_event (id, at, runtime_id, kind, detail_json)
+               VALUES ('01kc000000000000000000000m', '2026-12-10T08:00:02.000Z', NULL, 'reclassified', '{\"origin\":\"app\"}');
+             UPDATE app_state SET closed_at = '2026-12-10T09:00:00.000Z' WHERE id = 1;",
+        )
+        .unwrap();
+    }
+
+    /// Contenu de toutes les tables de 0001, ligne à ligne, en texte.
+    fn dump_v1_tables(c: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for (table, cols) in [
+            (
+                "project",
+                "id, name, description, sensitive, executor_prompt_id, output_dir, max_run_minutes, setup_params_json, created_at, updated_at, archived_at",
+            ),
+            (
+                "prompt",
+                "id, project_id, title, kind, current_version, created_at, archived_at",
+            ),
+            (
+                "prompt_version",
+                "prompt_id, version, body, params_schema, created_at",
+            ),
+            (
+                "project_file",
+                "id, project_id, local_path, size_bytes, sha256, added_at",
+            ),
+            (
+                "runtime_session",
+                "id, origin, state, stop_reason, requested_at, stopped_at",
+            ),
+            (
+                "setup_status",
+                "runtime_id, prompt_id, prompt_version, params_sha256, run_id, state",
+            ),
+            ("pending_output_purge", "run_id, queued_at"),
+            (
+                "run",
+                "id, project_id, prompt_id, prompt_version, runtime_id, params_json, state, failure_reason, exit_code, created_at, output_bytes_seen",
+            ),
+            (
+                "artifact",
+                "id, run_id, remote_path, local_path, size_bytes, sha256, remote_sha256, state",
+            ),
+            ("usage_sample", "id, taken_at, balance_cu, source"),
+            (
+                "guard_event",
+                "rowid, id, at, runtime_id, kind, detail_json",
+            ),
+            ("app_state", "id, closed_at"),
+        ] {
+            let mut stmt = c
+                .prepare(&format!("SELECT {cols} FROM {table} ORDER BY rowid"))
+                .unwrap();
+            let n = stmt.column_count();
+            let rows = stmt
+                .query_map([], |r| {
+                    let mut line = format!("{table}:");
+                    for i in 0..n {
+                        let v: rusqlite::types::Value = r.get(i)?;
+                        line.push_str(&format!(" {v:?}"));
+                    }
+                    Ok(line)
+                })
+                .unwrap();
+            out.extend(rows.map(Result::unwrap));
+        }
+        out
+    }
+
+    /// EXF-DAT-013 : migration 0002 sur une base remplie par 0001 → aucune
+    /// perte (chaque ligne de chaque table identique, ordre des
+    /// `GuardEvent` conservé), sauvegarde `pre-migration`, colonnes et
+    /// tables de 0002 présentes, nouvelle nature admise, ancienne liste
+    /// toujours fermée, déclencheurs actifs.
     #[test]
-    fn exf_dat_013_test_migration_2_on_base_filled_by_0001() {
+    fn exf_dat_013_migration_0002_on_base_filled_by_0001_loses_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let clock = clock();
         base_v1_with_data(dir.path(), &clock);
+        fill_rest_of_v1(dir.path());
+        let before = dump_v1_tables(&Connection::open(dir.path().join(MAIN_FILE)).unwrap());
+        assert_eq!(before.len(), 14, "{before:#?}");
+
         let (store, report) = open_v2(dir.path(), &clock);
         assert_eq!(report.main_migrations, vec![2]);
+        assert!(report.backup.is_some(), "sauvegarde pre-migration");
         store.close().unwrap();
 
         let c = Connection::open(dir.path().join(MAIN_FILE)).unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
         assert_eq!(migrate::user_version(&c, MAIN_FILE).unwrap(), 2);
-        for table in [
-            "project",
-            "prompt",
-            "prompt_version",
-            "runtime_session",
-            "run",
-        ] {
-            assert_eq!(
-                count(&c, &format!("SELECT count(*) FROM {table}")),
-                1,
-                "{table}"
-            );
-        }
-        assert_eq!(count(&c, "SELECT count(*) FROM test_only_v2"), 0);
-        // Le déclencheur de 0001 reste actif sur les lignes existantes.
+        assert_eq!(dump_v1_tables(&c), before, "aucune perte, ordre conservé");
+        // Valeurs par défaut des colonnes ajoutées.
+        let kind: String = c
+            .query_row("SELECT kind FROM run", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kind, "main");
+        let consent: Option<String> = c
+            .query_row("SELECT upload_consent_at FROM project", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(consent, None);
+        assert_eq!(count(&c, "SELECT count(*) FROM run_input"), 0);
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM sqlite_master WHERE name = 'guard_event_0002'"
+            ),
+            0
+        );
+        let check: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok");
+        let fk: i64 = c
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk, 0, "aucune clé étrangère orpheline");
+        // Nouvelle nature admise, liste toujours fermée.
+        c.execute(
+            "INSERT INTO guard_event (id, at, kind, detail_json)
+             VALUES ('01kc0000000000000000000010', '2026-12-12T08:00:00.000Z', 'remote_cleanup_failed', '{}')",
+            [],
+        )
+        .unwrap();
+        let err = c
+            .execute(
+                "INSERT INTO guard_event (id, at, kind, detail_json)
+                 VALUES ('01kc0000000000000000000011', '2026-12-12T08:00:00.000Z', 'inconnue', '{}')",
+                [],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("CHECK"), "{err}");
+        let last: i64 = c
+            .query_row("SELECT max(rowid) FROM guard_event", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last, 4, "le rowid continue après les événements recopiés");
+        // Déclencheurs : 0001 toujours actif, 0002 actifs.
         let err = c
             .execute("UPDATE prompt_version SET body = 'x'", [])
             .unwrap_err();
         assert!(err.to_string().contains("immuable"), "{err}");
+        let err = c.execute("UPDATE run SET kind = 'setup'", []).unwrap_err();
+        assert!(err.to_string().contains("figés"), "{err}");
+        let err = c
+            .execute(
+                "INSERT INTO run (id, project_id, prompt_id, prompt_version, runtime_id, params_json, state, created_at, executor_prompt_id, executor_version)
+                 VALUES ('01kc0000000000000000000012', '01kc0000000000000000000000', '01kc0000000000000000000001', 1,
+                         'cv-abcdefgh-01kc0000000000000000000000', '{}', 'pending', '2026-12-12T08:00:00.000Z',
+                         '01kc0000000000000000000001', 7)",
+                [],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("exécuteur inexistante"), "{err}");
+        let err = c
+            .execute(
+                "INSERT INTO run (id, project_id, prompt_id, prompt_version, runtime_id, params_json, state, created_at, executor_prompt_id)
+                 VALUES ('01kc0000000000000000000013', '01kc0000000000000000000000', '01kc0000000000000000000001', 1,
+                         'cv-abcdefgh-01kc0000000000000000000000', '{}', 'pending', '2026-12-12T08:00:00.000Z',
+                         '01kc0000000000000000000001')",
+                [],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("CHECK"), "{err}");
+    }
+
+    /// EXF-DAT-010, EXF-DAT-013 : une migration 0002 qui échoue au milieu
+    /// (table `run_input` déjà présente) est annulée en entier : version 1,
+    /// aucune colonne ni table de 0002, `guard_event` intacte, base
+    /// rouvrable en version 1 ; l'erreur est rendue, jamais avalée.
+    #[test]
+    fn exf_dat_013_failed_migration_0002_rolls_back_entirely() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = clock();
+        base_v1_with_data(dir.path(), &clock);
+        fill_rest_of_v1(dir.path());
+        {
+            let c = Connection::open(dir.path().join(MAIN_FILE)).unwrap();
+            c.execute_batch("CREATE TABLE run_input (x INTEGER);")
+                .unwrap();
+        }
+        let before = dump_v1_tables(&Connection::open(dir.path().join(MAIN_FILE)).unwrap());
+
+        let c: Arc<dyn Clock> = Arc::new(clock.clone());
+        let err = Storage::open(dir.path(), c)
+            .err()
+            .expect("migration refusée");
+        assert!(matches!(err, StoreError::Sqlite { .. }), "{err:?}");
+
+        let c = Connection::open(dir.path().join(MAIN_FILE)).unwrap();
+        assert_eq!(migrate::user_version(&c, MAIN_FILE).unwrap(), 1);
+        assert_eq!(dump_v1_tables(&c), before, "rien n'a changé");
+        let cols: i64 = c
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('project') WHERE name = 'upload_consent_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 0, "colonne de 0002 annulée");
+        let cols: i64 = c
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('run') WHERE name = 'kind'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 0, "colonne de 0002 annulée");
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('guard_event_0002', 'run_unfinished', 'run_executor_version_exists')"
+            ),
+            0
+        );
+        drop(c);
+        // La base reste lisible par la version précédente du schéma.
+        let c: Arc<dyn Clock> = Arc::new(clock);
+        let (store, report) = Storage::open_with(dir.path(), c, MAIN_V1).unwrap();
+        assert!(report.main_migrations.is_empty());
+        store.close().unwrap();
     }
 }

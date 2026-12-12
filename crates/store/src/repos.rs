@@ -9,11 +9,12 @@ use collabview_core::colab::{RuntimeSpecKey, Shape, Variant};
 use collabview_core::cost::CuRate;
 use collabview_core::guard::{GuardEvent, GuardEventKind, detail_key};
 use collabview_core::repo::{
-    AppStateRepo, GuardEventRepo, NewProject, NewProjectFile, NewPrompt, NewRun, Page, PageRequest,
+    AppStateRepo, Artifact, ArtifactId, ArtifactRepo, ArtifactState, ArtifactUpdate, FailureReason,
+    GuardEventRepo, NewArtifact, NewProject, NewProjectFile, NewPrompt, NewRun, Page, PageRequest,
     PilotWrite, PilotWriteRepo, Project, ProjectFile, ProjectFileId, ProjectId, ProjectPatch,
     ProjectRepo, ProjectVolumes, Prompt, PromptId, PromptKind, PromptRepo, PromptVersion, Run,
-    RunId, RunRepo, RuntimeRecord, RuntimeRepo, StoreError, UsageRepo, UsageSample, UsageSampleId,
-    UsageSource,
+    RunExecutor, RunId, RunInput, RunKind, RunRepo, RunTransition, RuntimeRecord, RuntimeRepo,
+    StoreError, UsageRepo, UsageSample, UsageSampleId, UsageSource,
 };
 use collabview_core::runtime::{Origin, StopReason};
 use collabview_core::state::{RunState, RuntimeState, StateMachine};
@@ -178,7 +179,7 @@ fn paginate<T>(mut items: Vec<T>, limit: u32, cursor: impl Fn(&T) -> R<String>) 
 // ---------------------------------------------------------------- projets
 
 const PROJECT_COLS: &str = "id, name, description, sensitive, executor_prompt_id, output_dir, \
-     max_run_minutes, setup_params_json, created_at, updated_at, archived_at";
+     max_run_minutes, setup_params_json, created_at, updated_at, archived_at, upload_consent_at";
 
 fn project_row(r: &Row<'_>) -> rusqlite::Result<R<Project>> {
     let id: String = r.get(0)?;
@@ -187,6 +188,7 @@ fn project_row(r: &Row<'_>) -> rusqlite::Result<R<Project>> {
     let created: String = r.get(8)?;
     let updated: String = r.get(9)?;
     let archived: Option<String> = r.get(10)?;
+    let consent: Option<String> = r.get(11)?;
     let name: String = r.get(1)?;
     let description: String = r.get(2)?;
     let sensitive: bool = r.get(3)?;
@@ -207,6 +209,7 @@ fn project_row(r: &Row<'_>) -> rusqlite::Result<R<Project>> {
             created_at: ts_from_sql("project.created_at", &created)?,
             updated_at: ts_from_sql("project.updated_at", &updated)?,
             archived_at: opt_ts_from_sql("project.archived_at", archived)?,
+            upload_consent_at: opt_ts_from_sql("project.upload_consent_at", consent)?,
         })
     })())
 }
@@ -334,6 +337,17 @@ fn update_project(
         set("description", v)?;
     }
     if let Some(v) = &patch.sensitive {
+        // ENF-PRIV-004 (décision du 2026-12-12) : passage de faux à vrai →
+        // accord d'envoi effacé, il sera redemandé. Même transaction.
+        let n = tx
+            .execute(
+                "UPDATE project SET upload_consent_at = NULL WHERE id = ?1 AND sensitive = 0 AND ?2",
+                params![id, v],
+            )
+            .map_err(|e| sql(&e))?;
+        if n > 0 {
+            tracing::info!(target: "collabview_store", project_id = %id, "projet de nouveau sensitive : accord d'envoi effacé (ENF-PRIV-004)");
+        }
         set("sensitive", v)?;
     }
     if let Some(v) = &patch.output_dir {
@@ -1051,7 +1065,12 @@ fn read_closed_at(c: &mut Connection) -> R<Option<UtcDateTime>> {
 
 const RUN_COLS: &str = "id, project_id, prompt_id, prompt_version, runtime_id, params_json, state, \
      failure_reason, exit_code, created_at, started_at, ended_at, output_bytes_seen, \
-     output_truncated, output_purged, output_lost, estimated_cu";
+     output_truncated, output_purged, output_lost, estimated_cu, kind, executor_prompt_id, \
+     executor_version";
+
+/// États non finaux d'un run, dans l'ordre de 03 §3.3 ; même liste que
+/// l'index partiel `run_unfinished` de la migration 0002.
+const UNFINISHED_STATES_SQL: &str = "'pending','uploading','running','collecting','cancelling'";
 
 fn run_row(r: &Row<'_>) -> rusqlite::Result<R<Run>> {
     let id: String = r.get(0)?;
@@ -1071,7 +1090,23 @@ fn run_row(r: &Row<'_>) -> rusqlite::Result<R<Run>> {
     let purged: bool = r.get(14)?;
     let lost: bool = r.get(15)?;
     let estimated_cu: Option<f64> = r.get(16)?;
+    let kind: String = r.get(17)?;
+    let executor_id: Option<String> = r.get(18)?;
+    let executor_version: Option<i64> = r.get(19)?;
     Ok((|| {
+        let executor = match (executor_id, executor_version) {
+            (None, None) => None,
+            (Some(e), Some(v)) => Some(RunExecutor {
+                prompt_id: PromptId::parse(&e).map_err(|_| stored("run.executor_prompt_id", &e))?,
+                version: u32_from_sql("run.executor_version", v)?,
+            }),
+            (e, v) => {
+                return Err(stored(
+                    "run.executor_prompt_id",
+                    &format!("{e:?} / version {v:?}"),
+                ));
+            }
+        };
         Ok(Run {
             id: RunId::parse(&id).map_err(|_| stored("run.id", &id))?,
             project_id: ProjectId::parse(&project)
@@ -1080,9 +1115,13 @@ fn run_row(r: &Row<'_>) -> rusqlite::Result<R<Run>> {
             prompt_version: u32_from_sql("run.prompt_version", version)?,
             runtime_id: RuntimeId::parse(&runtime)
                 .map_err(|_| stored("run.runtime_id", &runtime))?,
+            kind: RunKind::parse(&kind).ok_or_else(|| stored("run.kind", &kind))?,
+            executor,
             params_json,
             state: state_from_sql::<RunState>("run.state", &state)?,
-            failure_reason,
+            failure_reason: failure_reason
+                .map(|v| FailureReason::parse(&v).ok_or_else(|| stored("run.failure_reason", &v)))
+                .transpose()?,
             exit_code,
             created_at: ts_from_sql("run.created_at", &created)?,
             started_at: opt_ts_from_sql("run.started_at", started)?,
@@ -1107,33 +1146,119 @@ fn get_run(c: &Connection, id: &str) -> R<Run> {
     .ok_or_else(|| not_found("run", id))?
 }
 
+/// Nom d'une entrée dans `in/` : un seul composant de 1 à 255 caractères,
+/// sans séparateur, caractère de contrôle ni `:`, et ni `.` ni `..`. Le
+/// confinement complet des chemins distants (EXF-ART-003) relève du
+/// lot C ; ce contrôle n'en est que le minimum, en base.
+fn validate_remote_name(name: &str) -> R<()> {
+    let n = name.chars().count();
+    let ok = (1..=255).contains(&n)
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|ch| ch == '/' || ch == '\\' || ch == ':' || ch.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(
+            "run_input.remote_name",
+            format!("un seul composant de 1 à 255 caractères attendu, reçu {name:?}"),
+        ))
+    }
+}
+
+/// Cohérence entre la nature du run, le type du prompt et l'exécuteur
+/// (07 §2, EXF-PRM-004, décision n° 7 du 2026-12-12).
+fn check_run_shape(prompt_kind: PromptKind, new: &NewRun) -> R<()> {
+    match (prompt_kind, new.kind) {
+        (PromptKind::Setup, RunKind::Setup)
+        | (PromptKind::Code | PromptKind::Text, RunKind::Main) => {}
+        (p, k) => {
+            return Err(invalid(
+                "kind",
+                format!("run {} pour un prompt {}", k.as_str(), p.as_str()),
+            ));
+        }
+    }
+    match (prompt_kind, &new.executor) {
+        (PromptKind::Text, None) => Err(invalid(
+            "executor_prompt_id",
+            "un prompt text exige un exécuteur figé (EXF-PRM-004)",
+        )),
+        (PromptKind::Code | PromptKind::Setup, Some(_)) => Err(invalid(
+            "executor_prompt_id",
+            "exécuteur réservé aux prompts text",
+        )),
+        _ if new.kind == RunKind::Setup && !new.inputs.is_empty() => Err(invalid(
+            "inputs",
+            "paramètres files refusés dans un setup (décision du 2026-12-12)",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn create_run(c: &mut Connection, now: UtcDateTime, new: &NewRun) -> R<Run> {
+    for input in &new.inputs {
+        validate_remote_name(&input.remote_name)?;
+        validate_sha256(&input.sha256)?;
+    }
+    let mut names = std::collections::HashSet::new();
+    if let Some(dup) = new
+        .inputs
+        .iter()
+        .find(|i| !names.insert(i.remote_name.as_str()))
+    {
+        return Err(invalid(
+            "run_input.remote_name",
+            format!("nom en double dans in/ : {:?}", dup.remote_name),
+        ));
+    }
     let id = new_ulid(now)?;
-    let tx = c
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| sql(&e))?;
+    let tx = immediate(c)?;
     // Le schéma ne lie pas `run.project_id` au projet du prompt : vérifié
-    // ici, dans la même transaction que l'insertion.
-    let prompt_project: Option<String> = tx
+    // ici, dans la même transaction que l'insertion. Prompt absent : la
+    // clé étrangère le refuse à l'insertion (`Constraint`, EXF-DAT-002).
+    let prompt: Option<(String, String)> = tx
         .query_row(
-            "SELECT project_id FROM prompt WHERE id = ?1",
+            "SELECT project_id, kind FROM prompt WHERE id = ?1",
             [new.prompt_id.as_str()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(|e| sql(&e))?;
-    if prompt_project
-        .as_deref()
-        .is_some_and(|p| p != new.project_id.as_str())
-    {
-        return Err(StoreError::InvalidInput {
-            field: "prompt_id",
-            reason: "le prompt appartient à un autre projet".to_owned(),
-        });
+    if let Some((project, kind)) = &prompt {
+        if project != new.project_id.as_str() {
+            return Err(StoreError::InvalidInput {
+                field: "prompt_id",
+                reason: "le prompt appartient à un autre projet".to_owned(),
+            });
+        }
+        check_run_shape(kind_from_sql(kind)?, new)?;
+    }
+    if let Some(ex) = &new.executor {
+        let executor: Option<(String, String)> = tx
+            .query_row(
+                "SELECT project_id, kind FROM prompt WHERE id = ?1",
+                [ex.prompt_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| sql(&e))?;
+        match executor {
+            Some((project, kind)) if project == new.project_id.as_str() && kind == "code" => {}
+            _ => {
+                return Err(invalid(
+                    "executor_prompt_id",
+                    "l'exécuteur doit être un prompt code du projet",
+                ));
+            }
+        }
     }
     tx.execute(
-        "INSERT INTO run (id, project_id, prompt_id, prompt_version, runtime_id, params_json, state, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO run (id, project_id, prompt_id, prompt_version, runtime_id, params_json, state, created_at,
+                          kind, executor_prompt_id, executor_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             id,
             new.project_id.as_str(),
@@ -1143,11 +1268,39 @@ fn create_run(c: &mut Connection, now: UtcDateTime, new: &NewRun) -> R<Run> {
             new.params_json,
             RunState::Pending.as_str(),
             ts_to_sql(now)?,
+            new.kind.as_str(),
+            new.executor.as_ref().map(|e| e.prompt_id.as_str()),
+            new.executor.as_ref().map(|e| e.version),
         ],
     )
     .map_err(|e| sql(&e))?;
+    for (seq, input) in new.inputs.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO run_input (run_id, seq, param, project_file_id, remote_name, local_path, size_bytes, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                u64_to_sql("run_input.seq", seq as u64)?,
+                input.param,
+                input.project_file_id.as_ref().map(ProjectFileId::as_str),
+                input.remote_name,
+                input.local_path,
+                u64_to_sql("run_input.size_bytes", input.size_bytes)?,
+                input.sha256,
+            ],
+        )
+        .map_err(|e| sql(&e))?;
+    }
     tx.commit().map_err(|e| sql(&e))?;
-    tracing::info!(target: "collabview_store", run_id = %id, runtime_id = %new.runtime_id.as_str(), prompt_version = new.prompt_version, "run créé");
+    tracing::info!(
+        target: "collabview_store",
+        run_id = %id,
+        runtime_id = %new.runtime_id.as_str(),
+        prompt_version = new.prompt_version,
+        kind = new.kind.as_str(),
+        inputs = new.inputs.len(),
+        "run créé"
+    );
     get_run(c, &id)
 }
 
@@ -1171,6 +1324,333 @@ fn list_runs(c: &Connection, project: &str, page: &PageRequest) -> R<Page<Run>> 
     paginate(items, page.limit(), |r: &Run| {
         Ok(format!("{}|{}", ts_to_sql(r.created_at)?, r.id.as_str()))
     })
+}
+
+fn list_runs_by_version(
+    c: &Connection,
+    prompt: &str,
+    version: u32,
+    page: &PageRequest,
+) -> R<Page<Run>> {
+    let after = time_cursor(page.after())?;
+    let (ts, id) = after.unzip();
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT {RUN_COLS} FROM run
+             WHERE prompt_id = ?1 AND prompt_version = ?2
+               AND (?3 IS NULL OR created_at < ?3 OR (created_at = ?3 AND id < ?4))
+             ORDER BY created_at DESC, id DESC LIMIT ?5"
+        ))
+        .map_err(|e| sql(&e))?;
+    let rows = stmt
+        .query_map(params![prompt, version, ts, id, page.limit() + 1], run_row)
+        .map_err(|e| sql(&e))?;
+    let items = rows
+        .map(|r| r.map_err(|e| sql(&e))?)
+        .collect::<R<Vec<_>>>()?;
+    paginate(items, page.limit(), |r: &Run| {
+        Ok(format!("{}|{}", ts_to_sql(r.created_at)?, r.id.as_str()))
+    })
+}
+
+fn list_unfinished_runs(c: &Connection) -> R<Vec<Run>> {
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT {RUN_COLS} FROM run WHERE state IN ({UNFINISHED_STATES_SQL})
+             ORDER BY created_at, id"
+        ))
+        .map_err(|e| sql(&e))?;
+    let rows = stmt.query_map([], run_row).map_err(|e| sql(&e))?;
+    rows.map(|r| r.map_err(|e| sql(&e))?).collect()
+}
+
+/// Changement d'état par comparaison et écriture (voir
+/// `RunRepo::transition`) : l'arc est vérifié contre 03 §3.3, puis
+/// appliqué seulement si l'état en base est encore `from`.
+fn transition_run(c: &mut Connection, id: &str, t: &RunTransition) -> R<Run> {
+    if !t.from.allows(t.to) {
+        return Err(invalid(
+            "run.state",
+            format!(
+                "arc absent de 03 §3.3 : {} → {}",
+                t.from.as_str(),
+                t.to.as_str()
+            ),
+        ));
+    }
+    match (t.to, t.failure_reason) {
+        (RunState::Failed, None) => {
+            return Err(invalid(
+                "failure_reason",
+                "obligatoire pour passer à failed",
+            ));
+        }
+        (to, Some(_)) if to != RunState::Failed => {
+            return Err(invalid(
+                "failure_reason",
+                format!("interdite pour passer à {}", to.as_str()),
+            ));
+        }
+        _ => {}
+    }
+    if let Some(cu) = t.estimated_cu
+        && !(cu.is_finite() && cu >= 0.0)
+    {
+        return Err(invalid("estimated_cu", format!("valeur refusée : {cu}")));
+    }
+    let tx = immediate(c)?;
+    let n = tx
+        .execute(
+            "UPDATE run SET state = ?1,
+                    failure_reason = COALESCE(?2, failure_reason),
+                    exit_code = COALESCE(?3, exit_code),
+                    started_at = COALESCE(?4, started_at),
+                    ended_at = COALESCE(?5, ended_at),
+                    estimated_cu = COALESCE(?6, estimated_cu)
+             WHERE id = ?7 AND state = ?8",
+            params![
+                t.to.as_str(),
+                t.failure_reason.map(FailureReason::as_str),
+                t.exit_code,
+                opt_ts(t.started_at)?,
+                opt_ts(t.ended_at)?,
+                t.estimated_cu,
+                id,
+                t.from.as_str(),
+            ],
+        )
+        .map_err(|e| sql(&e))?;
+    if n == 0 {
+        let current: Option<String> = tx
+            .query_row("SELECT state FROM run WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .map_err(|e| sql(&e))?;
+        let Some(current) = current else {
+            return Err(not_found("run", id));
+        };
+        tracing::warn!(
+            target: "collabview_store",
+            run_id = id,
+            expected = t.from.as_str(),
+            found = current.as_str(),
+            to = t.to.as_str(),
+            "transition de run refusée : état modifié entre-temps"
+        );
+        return Err(StoreError::Constraint {
+            detail: format!(
+                "run {id} : état {current} en base, {} attendu",
+                t.from.as_str()
+            ),
+        });
+    }
+    tx.commit().map_err(|e| sql(&e))?;
+    tracing::info!(
+        target: "collabview_store",
+        run_id = id,
+        from = t.from.as_str(),
+        to = t.to.as_str(),
+        failure_reason = t.failure_reason.map(FailureReason::as_str),
+        "transition de run"
+    );
+    get_run(c, id)
+}
+
+fn record_output_progress(c: &mut Connection, id: &str, seen: u64, truncated: bool) -> R<Run> {
+    let seen_sql = u64_to_sql("output_bytes_seen", seen)?;
+    let n = c
+        .execute(
+            "UPDATE run SET output_bytes_seen = ?1, output_truncated = (output_truncated OR ?2)
+             WHERE id = ?3 AND output_bytes_seen <= ?1",
+            params![seen_sql, truncated, id],
+        )
+        .map_err(|e| sql(&e))?;
+    if n == 0 {
+        let current = get_run(c, id)?;
+        return Err(invalid(
+            "output_bytes_seen",
+            format!(
+                "recul refusé : {seen} < {} déjà vus",
+                current.output_bytes_seen
+            ),
+        ));
+    }
+    get_run(c, id)
+}
+
+fn run_inputs(c: &Connection, id: &str) -> R<Vec<RunInput>> {
+    let mut stmt = c
+        .prepare(
+            "SELECT run_id, seq, param, project_file_id, remote_name, local_path, size_bytes, sha256
+             FROM run_input WHERE run_id = ?1 ORDER BY seq",
+        )
+        .map_err(|e| sql(&e))?;
+    let rows = stmt
+        .query_map([id], |r| {
+            let run: String = r.get(0)?;
+            let seq: i64 = r.get(1)?;
+            let param: String = r.get(2)?;
+            let file: Option<String> = r.get(3)?;
+            let remote_name: String = r.get(4)?;
+            let local_path: String = r.get(5)?;
+            let size: i64 = r.get(6)?;
+            let sha256: String = r.get(7)?;
+            Ok((|| {
+                Ok(RunInput {
+                    run_id: RunId::parse(&run).map_err(|_| stored("run_input.run_id", &run))?,
+                    seq: u32_from_sql("run_input.seq", seq)?,
+                    param,
+                    project_file_id: file
+                        .map(|f| {
+                            ProjectFileId::parse(&f)
+                                .map_err(|_| stored("run_input.project_file_id", &f))
+                        })
+                        .transpose()?,
+                    remote_name,
+                    local_path,
+                    size_bytes: u64_from_sql("run_input.size_bytes", size)?,
+                    sha256,
+                })
+            })())
+        })
+        .map_err(|e| sql(&e))?;
+    rows.map(|r| r.map_err(|e| sql(&e))?).collect()
+}
+
+// ---------------------------------------------------------------- artefacts
+
+const ARTIFACT_COLS: &str =
+    "id, run_id, remote_path, local_path, size_bytes, sha256, remote_sha256, state";
+
+fn artifact_row(r: &Row<'_>) -> rusqlite::Result<R<Artifact>> {
+    let id: String = r.get(0)?;
+    let run: String = r.get(1)?;
+    let remote_path: String = r.get(2)?;
+    let local_path: Option<String> = r.get(3)?;
+    let size: i64 = r.get(4)?;
+    let sha256: Option<String> = r.get(5)?;
+    let remote_sha256: Option<String> = r.get(6)?;
+    let state: String = r.get(7)?;
+    Ok((|| {
+        Ok(Artifact {
+            id: ArtifactId::parse(&id).map_err(|_| stored("artifact.id", &id))?,
+            run_id: RunId::parse(&run).map_err(|_| stored("artifact.run_id", &run))?,
+            remote_path,
+            local_path,
+            size_bytes: u64_from_sql("artifact.size_bytes", size)?,
+            sha256,
+            remote_sha256,
+            state: ArtifactState::parse(&state).ok_or_else(|| stored("artifact.state", &state))?,
+        })
+    })())
+}
+
+fn get_artifact(c: &Connection, id: &str) -> R<Artifact> {
+    c.query_row(
+        &format!("SELECT {ARTIFACT_COLS} FROM artifact WHERE id = ?1"),
+        [id],
+        artifact_row,
+    )
+    .optional()
+    .map_err(|e| sql(&e))?
+    .ok_or_else(|| not_found("artifact", id))?
+}
+
+fn list_artifacts(c: &Connection, run: &str) -> R<Vec<Artifact>> {
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT {ARTIFACT_COLS} FROM artifact WHERE run_id = ?1 ORDER BY remote_path"
+        ))
+        .map_err(|e| sql(&e))?;
+    let rows = stmt.query_map([run], artifact_row).map_err(|e| sql(&e))?;
+    rows.map(|r| r.map_err(|e| sql(&e))?).collect()
+}
+
+fn record_listed_artifacts(
+    c: &mut Connection,
+    now: UtcDateTime,
+    run: &str,
+    items: &[NewArtifact],
+) -> R<Vec<Artifact>> {
+    for item in items {
+        if item.remote_path.is_empty() {
+            return Err(invalid("artifact.remote_path", "chemin vide"));
+        }
+        if let Some(h) = &item.remote_sha256 {
+            validate_sha256(h)?;
+        }
+    }
+    let tx = immediate(c)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM run WHERE id = ?1)",
+            [run],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql(&e))?;
+    if !exists {
+        return Err(not_found("run", run));
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let id = new_ulid(now)?;
+        tx.execute(
+            "INSERT INTO artifact (id, run_id, remote_path, size_bytes, remote_sha256, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                run,
+                item.remote_path,
+                u64_to_sql("artifact.size_bytes", item.size_bytes)?,
+                item.remote_sha256,
+                ArtifactState::Listed.as_str(),
+            ],
+        )
+        .map_err(|e| sql(&e))?;
+        ids.push(id);
+    }
+    tx.commit().map_err(|e| sql(&e))?;
+    tracing::info!(target: "collabview_store", run_id = run, artifacts = ids.len(), "artefacts du manifeste enregistrés");
+    ids.iter().map(|id| get_artifact(c, id)).collect()
+}
+
+fn update_artifact(c: &mut Connection, id: &str, u: &ArtifactUpdate) -> R<Artifact> {
+    if let Some(h) = &u.sha256 {
+        validate_sha256(h)?;
+    }
+    let tx = immediate(c)?;
+    let current = get_artifact(&tx, id)?;
+    let sha256 = u.sha256.clone().or(current.sha256);
+    let local_path = u.local_path.clone().or(current.local_path);
+    if matches!(u.state, ArtifactState::Verified | ArtifactState::Corrupt) && sha256.is_none() {
+        return Err(invalid(
+            "artifact.sha256",
+            format!(
+                "empreinte locale obligatoire pour {} (EXF-DAT-004)",
+                u.state.as_str()
+            ),
+        ));
+    }
+    if u.state == ArtifactState::Verified && local_path.is_none() {
+        return Err(invalid(
+            "artifact.local_path",
+            "chemin local obligatoire pour verified",
+        ));
+    }
+    tx.execute(
+        "UPDATE artifact SET state = ?1, sha256 = ?2, local_path = ?3 WHERE id = ?4",
+        params![u.state.as_str(), sha256, local_path, id],
+    )
+    .map_err(|e| sql(&e))?;
+    tx.commit().map_err(|e| sql(&e))?;
+    tracing::info!(
+        target: "collabview_store",
+        artifact_id = id,
+        run_id = current.run_id.as_str(),
+        from = current.state.as_str(),
+        to = u.state.as_str(),
+        "artefact mis à jour"
+    );
+    get_artifact(c, id)
 }
 
 // ---------------------------------------------------------------- relevés
@@ -1327,6 +1807,24 @@ impl ProjectRepo for Storage {
         })
         .await
     }
+    async fn record_upload_consent(&self, id: &ProjectId) -> R<Project> {
+        let ts = ts_to_sql(self.now())?;
+        let id = id.as_str().to_owned();
+        self.write(move |c| {
+            let n = c
+                .execute(
+                    "UPDATE project SET upload_consent_at = COALESCE(upload_consent_at, ?1) WHERE id = ?2",
+                    params![ts, id],
+                )
+                .map_err(|e| sql(&e))?;
+            if n == 0 {
+                return Err(not_found("project", &id));
+            }
+            tracing::info!(target: "collabview_store", project_id = %id, "accord d'envoi enregistré (ENF-PRIV-004)");
+            get_project(c, &id)
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1454,6 +1952,54 @@ impl RunRepo for Storage {
         let project = project.as_str().to_owned();
         self.read(move |c| list_runs(c, &project, &page)).await
     }
+    async fn list_by_prompt_version(
+        &self,
+        prompt: &PromptId,
+        version: u32,
+        page: PageRequest,
+    ) -> R<Page<Run>> {
+        let prompt = prompt.as_str().to_owned();
+        self.read(move |c| list_runs_by_version(c, &prompt, version, &page))
+            .await
+    }
+    async fn list_unfinished(&self) -> R<Vec<Run>> {
+        self.read(|c| list_unfinished_runs(c)).await
+    }
+    async fn transition(&self, id: &RunId, change: RunTransition) -> R<Run> {
+        let id = id.as_str().to_owned();
+        self.write(move |c| transition_run(c, &id, &change)).await
+    }
+    async fn record_output_progress(&self, id: &RunId, bytes_seen: u64, truncated: bool) -> R<Run> {
+        let id = id.as_str().to_owned();
+        self.write(move |c| record_output_progress(c, &id, bytes_seen, truncated))
+            .await
+    }
+    async fn inputs(&self, id: &RunId) -> R<Vec<RunInput>> {
+        let id = id.as_str().to_owned();
+        self.read(move |c| run_inputs(c, &id)).await
+    }
+}
+
+#[async_trait]
+impl ArtifactRepo for Storage {
+    async fn record_listed(&self, run: &RunId, items: Vec<NewArtifact>) -> R<Vec<Artifact>> {
+        let now = self.now();
+        let run = run.as_str().to_owned();
+        self.write(move |c| record_listed_artifacts(c, now, &run, &items))
+            .await
+    }
+    async fn update(&self, id: &ArtifactId, update: ArtifactUpdate) -> R<Artifact> {
+        let id = id.as_str().to_owned();
+        self.write(move |c| update_artifact(c, &id, &update)).await
+    }
+    async fn get(&self, id: &ArtifactId) -> R<Artifact> {
+        let id = id.as_str().to_owned();
+        self.read(move |c| get_artifact(c, &id)).await
+    }
+    async fn list_by_run(&self, run: &RunId) -> R<Vec<Artifact>> {
+        let run = run.as_str().to_owned();
+        self.read(move |c| list_artifacts(c, &run)).await
+    }
 }
 
 #[async_trait]
@@ -1517,6 +2063,22 @@ mod tests {
         let page = paginate(vec![1, 2, 3, 4], 3, |n: &i32| Ok(n.to_string())).unwrap();
         assert_eq!(page.items, vec![1, 2, 3]);
         assert_eq!(page.next.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn unfinished_states_are_the_non_final_states_of_the_run_machine() {
+        let expected: Vec<String> = RunState::ALL
+            .iter()
+            .filter(|s| !s.is_final())
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect();
+        assert_eq!(UNFINISHED_STATES_SQL, expected.join(","));
+        // Même liste que l'index partiel de la migration 0002.
+        assert!(
+            crate::migrate::MAIN[1]
+                .sql
+                .contains(&format!("WHERE state IN ({UNFINISHED_STATES_SQL})"))
+        );
     }
 
     #[test]

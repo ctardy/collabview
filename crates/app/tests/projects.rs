@@ -275,7 +275,10 @@ async fn exf_prj_002_delete_shows_volumes_removes_rows_and_keeps_local_files() {
                 prompt_id: prompts[i % 3].id.clone(),
                 prompt_version: 1,
                 runtime_id: rt.clone(),
+                kind: collabview_core::repo::RunKind::Main,
+                executor: None,
                 params_json: "{}".to_owned(),
+                inputs: Vec::new(),
             },
         )
         .await

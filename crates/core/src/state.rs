@@ -174,7 +174,7 @@ pub enum RunState {
     Succeeded,
     /// Échec (`failure_reason`).
     Failed,
-    /// Annulation en cours.
+    /// Annulation en cours (`cancel.request` déposé, 07 §4.1).
     Cancelling,
     /// Annulé.
     Cancelled,
@@ -234,6 +234,16 @@ impl StateMachine for RunState {
                 | (Pending, Interrupted)
                 | (Uploading, Interrupted)
                 | (Collecting, Interrupted)
+                // Décisions du 2026-12-12 (jalon 5, lot A0, 03 §3.3) :
+                // lancement impossible avant tout envoi (`launch_error`,
+                // setup en échec par exemple) ; processus terminé de
+                // lui-même pendant l'annulation (`status.json` porte une
+                // issue autre que `cancelled`) : collecte normale ; runtime
+                // perdu pendant l'annulation. Une annulation pendant
+                // `collecting` reste refusée (aucun arc).
+                | (Pending, Failed)
+                | (Cancelling, Collecting)
+                | (Cancelling, Interrupted)
         )
     }
 }

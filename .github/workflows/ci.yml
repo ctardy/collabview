@@ -101,6 +101,36 @@ jobs:
             exit 1
           fi
 
+  # Tests purs de `collabview-core` des chemins d'artefacts (EXF-ART-003,
+  # confinement) et de la marque de provenance (EXF-ART-007, partie pure),
+  # aussi sous Linux (décision n° 15 du 2026-12-12, 07 §5 ; macOS reporté).
+  # Limité à ces tests : la cible livrée reste Windows seul. Tant qu'aucun
+  # test ne correspond (livrés avec les artefacts, jalon 5), le job le
+  # signale par un avertissement visible, jamais par un succès muet.
+  # Décidé le 2026-12-12 : au lot C, l'avertissement devient une erreur
+  # (aucun test exécuté → job en échec).
+  # req: EXF-ART-003, EXF-ART-007
+  core-artifacts-linux:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Tests purs EXF-ART-003 et EXF-ART-007 (collabview-core)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(cargo test --locked -p collabview-core -- exf_art_003 exf_art_007 partial_art_003 partial_art_007 2>&1)
+          echo "$out"
+          if ! echo "$out" | grep -qE "test result: ok\. [1-9][0-9]* passed"; then
+            echo "::warning::aucun test EXF-ART-003/007 dans collabview-core pour l'instant (livrés avec les artefacts, jalon 5)"
+          fi
+
   # Interface : TypeScript strict, lint de sécurité et de traduction,
   # tests de composants, construction, dépendances npm (verrou, avis de
   # sécurité, licences). Scripts du dépôt, sans dépendance de plus.

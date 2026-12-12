@@ -57,6 +57,7 @@ pub const EXPORTED_TABLES: &[&str] = &[
     "runtime_session",
     "setup_status",
     "run",
+    "run_input",
     "artifact",
     "usage_sample",
     "guard_event",

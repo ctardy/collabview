@@ -9,7 +9,9 @@
 //!   (CONNAISSANCES) ;
 //! - [`MemSessions`] : port `RuntimeSessionFactory` (sonde `/api/status`
 //!   programmable, fichiers du runtime), qui compte chaque requête Jupyter
-//!   (EXF-RTM-022) ;
+//!   (EXF-RTM-022) ; au jalon 5 (lot A0), opérations de fichiers en
+//!   mémoire et exécution de contrôle confiée à un
+//!   [`crate::exec::ExecHandler`] (refusée sans gestionnaire) ;
 //! - [`ScriptedConfirm`] : port `UserConfirm` simulé (ENF-SEC-008) ;
 //! - [`MemPilotStore`] : ports `RuntimeRepo`, `PilotWriteRepo`, `GuardEventRepo` et
 //!   `AppStateRepo` en mémoire (la vraie base est `collabview-store`, que
@@ -29,11 +31,15 @@ use collabview_core::colab::{
     RuntimeSpecKey, Subscription, SubscriptionTier,
 };
 use collabview_core::confirm::{ConfirmError, ConfirmRequest};
-use collabview_core::gateway::{Bytes, GatewayError, RemoteEntry, RemoteEntryKind, RemotePath};
+use collabview_core::gateway::{
+    Bytes, ControlReply, ControlSnippet, DownloadSink, GatewayError, KernelId, ProgressSink,
+    RemoteEntry, RemoteEntryKind, RemotePath, TRANSFER_CHUNK_BYTES, TransferProgress, UploadSource,
+};
 use collabview_core::ports::{ColabControl, RuntimeSession, RuntimeSessionFactory, UserConfirm};
 use collabview_core::{RuntimeId, RuntimeName, SecretString};
 use tokio::sync::watch;
 
+use crate::exec::{ExecHandler, ExecOutcome, ExecRequest, RuntimeFiles, SharedExecHandler};
 use crate::fake::test_epoch;
 
 /// Appel reçu par [`MemColab`].
@@ -503,6 +509,23 @@ struct SessionsState {
     status_default: HashMap<String, StatusAnswer>,
     files: HashMap<String, BTreeMap<String, Vec<u8>>>,
     opened: Vec<String>,
+    exec_handler: Option<SharedExecHandler>,
+    next_kernel: u64,
+}
+
+/// Fichiers d'un runtime en mémoire, vus par un [`ExecHandler`].
+struct MemFiles<'a>(&'a mut BTreeMap<String, Vec<u8>>);
+
+impl RuntimeFiles for MemFiles<'_> {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.0.get(path).cloned()
+    }
+    fn write(&mut self, path: &str, content: &[u8]) {
+        self.0.insert(path.to_owned(), content.to_vec());
+    }
+    fn remove(&mut self, path: &str) -> bool {
+        self.0.remove(path).is_some()
+    }
 }
 
 /// Port `RuntimeSessionFactory` en mémoire : une session par
@@ -543,6 +566,22 @@ impl MemSessions {
             .entry(runtime.to_owned())
             .or_default()
             .insert(path.to_owned(), content.to_vec());
+    }
+
+    /// Branche l'exécution simulée des extraits de contrôle (jalon 5,
+    /// lot A0) ; sans gestionnaire, `exec_control` rend
+    /// [`GatewayError::NotImplemented`].
+    pub fn set_exec_handler(&self, handler: Arc<dyn ExecHandler>) {
+        lock(&self.state).exec_handler = Some(SharedExecHandler(handler));
+    }
+
+    /// Contenu d'un fichier du runtime, s'il existe.
+    #[must_use]
+    pub fn file(&self, runtime: &str, path: &str) -> Option<Vec<u8>> {
+        lock(&self.state)
+            .files
+            .get(runtime)
+            .and_then(|f| f.get(path).cloned())
     }
 
     /// Requêtes Jupyter reçues, toutes sessions confondues.
@@ -655,6 +694,105 @@ impl RuntimeSession for MemSession {
             .get(&self.runtime)
             .cloned()
             .unwrap_or(Ok(()))
+    }
+
+    async fn make_dir(&self, _path: &RemotePath) -> Result<(), GatewayError> {
+        // Les dossiers ne sont pas modélisés : un fichier crée ses parents.
+        self.sessions.requests.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn upload(
+        &self,
+        path: &RemotePath,
+        mut src: Box<dyn UploadSource>,
+        progress: ProgressSink,
+    ) -> Result<(), GatewayError> {
+        self.sessions.requests.fetch_add(1, Ordering::SeqCst);
+        let total = src.size();
+        let mut data = Vec::new();
+        loop {
+            let chunk = src.next_chunk(TRANSFER_CHUNK_BYTES).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        let sent = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if sent != total {
+            return Err(GatewayError::LocalTransfer {
+                detail: format!("source de {sent} octets pour {total} annoncés"),
+            });
+        }
+        lock(&self.sessions.state)
+            .files
+            .entry(self.runtime.clone())
+            .or_default()
+            .insert(path.0.clone(), data);
+        progress(TransferProgress {
+            transferred: sent,
+            total,
+            bytes_per_second: 0.0,
+        });
+        Ok(())
+    }
+
+    async fn download_range(
+        &self,
+        path: &RemotePath,
+        from: u64,
+        len: u64,
+        sink: &mut (dyn DownloadSink + Send),
+    ) -> Result<u64, GatewayError> {
+        let data = self.read_range(path, from, len).await?;
+        sink.write(&data).await?;
+        Ok(u64::try_from(data.len()).unwrap_or(u64::MAX))
+    }
+
+    async fn delete(&self, path: &RemotePath) -> Result<(), GatewayError> {
+        self.sessions.requests.fetch_add(1, Ordering::SeqCst);
+        let mut s = lock(&self.sessions.state);
+        let files = s.files.entry(self.runtime.clone()).or_default();
+        let prefix = format!("{}/", path.0.trim_end_matches('/'));
+        let before = files.len();
+        files.retain(|p, _| p != &path.0 && !p.starts_with(&prefix));
+        if files.len() == before {
+            return Err(GatewayError::FileNotFound);
+        }
+        Ok(())
+    }
+
+    async fn create_kernel(&self) -> Result<KernelId, GatewayError> {
+        self.sessions.requests.fetch_add(1, Ordering::SeqCst);
+        let mut s = lock(&self.sessions.state);
+        s.next_kernel += 1;
+        Ok(KernelId(format!("kernel-{}", s.next_kernel)))
+    }
+
+    async fn exec_control(
+        &self,
+        kernel: &KernelId,
+        code: &ControlSnippet,
+        _timeout: Duration,
+    ) -> Result<ControlReply, GatewayError> {
+        self.sessions.requests.fetch_add(1, Ordering::SeqCst);
+        let mut s = lock(&self.sessions.state);
+        let Some(handler) = s.exec_handler.clone() else {
+            return Err(GatewayError::NotImplemented {
+                operation: "exec_control",
+            });
+        };
+        let files = s.files.entry(self.runtime.clone()).or_default();
+        let req = ExecRequest {
+            runtime_id: &self.runtime,
+            kernel_id: &kernel.0,
+            code: &code.0,
+        };
+        match handler.0.execute(&req, &mut MemFiles(files)) {
+            ExecOutcome::Replied { output } => Ok(ControlReply { output }),
+            ExecOutcome::LostAfterSend => Err(GatewayError::OutcomeUnknown),
+            ExecOutcome::KernelNotFound => Err(GatewayError::KernelNotFound),
+        }
     }
 }
 

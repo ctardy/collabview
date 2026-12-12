@@ -68,6 +68,10 @@ const RUN_ARCS: &[(&str, &str)] = &[
     ("pending", "interrupted"),
     ("uploading", "interrupted"),
     ("collecting", "interrupted"),
+    // Décisions du 2026-12-12 (jalon 5, lot A0), reportées dans 03 §3.3.
+    ("pending", "failed"),
+    ("cancelling", "collecting"),
+    ("cancelling", "interrupted"),
 ];
 
 fn in_graph<S: StateMachine>(arcs: &[(&str, &str)], from: S, to: S) -> bool {
@@ -196,6 +200,40 @@ fn exf_dat_005_attach_arcs_are_accepted_and_stopped_to_starting_is_refused() {
     assert_eq!(
         err.to_string(),
         "transition interdite (runtime) : stopped → starting"
+    );
+}
+
+/// Arcs du run décidés le 2026-12-12 (jalon 5, lot A0, 03 §3.3) : échec
+/// du lancement depuis `pending` (`launch_error`), fin du processus
+/// constatée pendant l'annulation (`cancelling → collecting`), runtime
+/// perdu pendant l'annulation ; une annulation pendant `collecting` est
+/// refusée.
+#[test]
+fn exf_dat_005_run_arcs_decided_for_milestone_5() {
+    assert_eq!(
+        RunState::Pending.transition(RunState::Failed),
+        Ok(RunState::Failed)
+    );
+    assert_eq!(
+        RunState::Cancelling.transition(RunState::Collecting),
+        Ok(RunState::Collecting)
+    );
+    assert_eq!(
+        RunState::Cancelling.transition(RunState::Interrupted),
+        Ok(RunState::Interrupted)
+    );
+    assert_eq!(
+        RunState::Collecting.transition(RunState::Cancelling),
+        Err(DomainError::IllegalTransition {
+            machine: "run",
+            from: "collecting",
+            to: "cancelling",
+        })
+    );
+    assert!(
+        RunState::Collecting
+            .transition(RunState::Cancelled)
+            .is_err()
     );
 }
 

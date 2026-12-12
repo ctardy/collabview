@@ -18,8 +18,8 @@ use crate::colab::{
 };
 use crate::confirm::{ConfirmError, ConfirmRequest};
 use crate::gateway::{
-    Bytes, ControlReply, ControlSnippet, FileDigest, GatewayError, LocalFile, LocalPath,
-    ProgressSink, RemoteEntry, RemotePath,
+    Bytes, ControlReply, ControlSnippet, DownloadSink, GatewayError, KernelId, ProgressSink,
+    RemoteEntry, RemotePath, UploadSource,
 };
 use crate::ids::RuntimeName;
 use crate::secret::SecretString;
@@ -47,50 +47,6 @@ pub trait ColabControl: Send + Sync {
     async fn delete_runtime(&self, name: &RuntimeName) -> Result<(), ColabError>;
 }
 
-/// Serveur Jupyter d'un runtime (04 §3).
-#[async_trait]
-pub trait RuntimeGateway: Send + Sync {
-    /// Envoi d'un fichier (`PUT contents`, par morceaux).
-    async fn upload(
-        &self,
-        rt: &RuntimeName,
-        path: &RemotePath,
-        src: LocalFile,
-        progress: ProgressSink,
-    ) -> Result<(), GatewayError>;
-    /// Lecture d'une plage (`GET files` avec `Range`).
-    async fn read_range(
-        &self,
-        rt: &RuntimeName,
-        path: &RemotePath,
-        from: u64,
-        max: u64,
-    ) -> Result<Bytes, GatewayError>;
-    /// Téléchargement vérifié par SHA-256.
-    async fn download(
-        &self,
-        rt: &RuntimeName,
-        path: &RemotePath,
-        dst: &LocalPath,
-        progress: ProgressSink,
-    ) -> Result<FileDigest, GatewayError>;
-    /// Liste d'un dossier (`GET contents`).
-    async fn list_dir(
-        &self,
-        rt: &RuntimeName,
-        path: &RemotePath,
-    ) -> Result<Vec<RemoteEntry>, GatewayError>;
-    /// Suppression (`DELETE contents`).
-    async fn delete(&self, rt: &RuntimeName, path: &RemotePath) -> Result<(), GatewayError>;
-    /// Exécution d'un court extrait de contrôle par le noyau.
-    async fn exec_control(
-        &self,
-        rt: &RuntimeName,
-        code: &ControlSnippet,
-        timeout: Duration,
-    ) -> Result<ControlReply, GatewayError>;
-}
-
 /// Session sur le serveur Jupyter d'un runtime, liée à **une**
 /// `connectionInfo` (URL et jeton court) : elle n'en change jamais. Le
 /// `RuntimeSupervisor` de `collabview-engine` en ouvre une nouvelle après
@@ -98,8 +54,12 @@ pub trait RuntimeGateway: Send + Sync {
 /// décision du 2026-12-11) ; une requête en cours garde la sienne.
 ///
 /// Port ajouté au lot 2b-1 (02 §2) : seules les opérations de lecture du
-/// jalon 2 ; les autres opérations de [`RuntimeGateway`] y entreront avec
-/// leur jalon.
+/// jalon 2 ; les autres opérations y entrent avec
+/// leur jalon. **Jalon 5, lot A0 (2026-12-12)** : dossier, envoi en flux,
+/// téléchargement par plage, suppression, noyau et exécution de contrôle
+/// (signatures ; implémentations aux lots A et B, d'ici là
+/// [`GatewayError::NotImplemented`]). Chemins : relatifs à la racine `/`
+/// de l'API `contents`, sous `content/collabview/` (07 §3).
 #[async_trait]
 pub trait RuntimeSession: Send + Sync {
     /// Liste d'un dossier (`GET contents`).
@@ -116,6 +76,72 @@ pub trait RuntimeSession: Send + Sync {
     /// EXF-RTM-004) ; un 500 n'est pas un échec à lui seul (ENF-RES-012),
     /// c'est l'appelant qui en juge.
     async fn status(&self) -> Result<(), GatewayError>;
+
+    /// Crée un dossier (`PUT contents {type: "directory"}`) ; le parent
+    /// doit exister (04 §3). Jalon 5.
+    async fn make_dir(&self, path: &RemotePath) -> Result<(), GatewayError>;
+
+    /// Envoi **en flux** de `src` vers `path` (`PUT contents`, 04 §3) :
+    /// jusqu'à [`crate::gateway::TRANSFER_CHUNK_BYTES`] octets, une seule
+    /// requête sans `chunk`, relançable ; au-delà, morceaux de 8 Mio,
+    /// `chunk` = 1, 2, … puis −1 (EXF-COL-010), jamais rejoués seuls : un
+    /// échec interrompt l'envoi, que l'appelant recommence au morceau 1
+    /// avec une source neuve (EXF-COL-014). Progression émise au plus
+    /// toutes les 250 ms (EXF-COL-013). Un PUT en une seule requête est
+    /// idempotent : c'est le dépôt de `cancel.request` (décision n° 2 du
+    /// 2026-12-12, 07 §4.1). Jalon 5.
+    async fn upload(
+        &self,
+        path: &RemotePath,
+        src: Box<dyn UploadSource>,
+        progress: ProgressSink,
+    ) -> Result<(), GatewayError>;
+
+    /// Téléchargement de la plage `[from, from + len)` de `path` (`GET
+    /// files` avec `Range`, réponse 206) vers `sink`, au fil de la réponse ;
+    /// rend le nombre d'octets écrits (au plus `len`, moins à la fin du
+    /// fichier). Le client contrôle la longueur reçue sans dépendre de
+    /// `Content-Range` : un corps plus long que la plage est une
+    /// [`GatewayError::ContractViolation`] (EXF-COL-011). Le découpage en
+    /// plages de 8 Mio, le fichier `.part`, la reprise à l'octet près et la
+    /// vérification du SHA-256 relèvent de l'appelant. Jalon 5.
+    async fn download_range(
+        &self,
+        path: &RemotePath,
+        from: u64,
+        len: u64,
+        sink: &mut (dyn DownloadSink + Send),
+    ) -> Result<u64, GatewayError>;
+
+    /// Suppression d'un fichier ou d'un dossier (`DELETE contents`, **À
+    /// VÉRIFIER** à travers le proxy, 04 §3). Jamais relancée (une seconde
+    /// suppression répondrait 404). Sert au nettoyage d'un projet
+    /// `sensitive` (ENF-PRIV-003) ; un échec est un `GuardEvent`
+    /// `remote_cleanup_failed`. Jalon 5.
+    async fn delete(&self, path: &RemotePath) -> Result<(), GatewayError>;
+
+    /// Crée un noyau (`POST {url}/api/kernels`, noyau par défaut `python3`).
+    /// Décision n° 9 du 2026-12-12 : un noyau par runtime, identifiant
+    /// gardé en mémoire par l'appelant, recréé seulement sur
+    /// [`GatewayError::KernelNotFound`]. Jalon 5.
+    async fn create_kernel(&self) -> Result<KernelId, GatewayError>;
+
+    /// Exécution d'un court extrait de contrôle par le noyau `kernel`
+    /// (EXF-COL-007, 04 §3.1) : une WebSocket **neuve** par appel, fermée
+    /// ensuite ; protocole JSON par défaut ; jeton en en-tête et en
+    /// paramètre `colab-runtime-proxy-token` ; `kernel_info_request` /
+    /// `kernel_info_reply` avant tout `execute_request`. Une coupure
+    /// **avant** l'envoi d'`execute_request` est réessayée (attente
+    /// d'ENF-COL-001, nombre borné) ; une poignée de main refusée par un 404
+    /// rend [`GatewayError::KernelNotFound`]. Une coupure ou un délai
+    /// **après** l'envoi rend [`GatewayError::OutcomeUnknown`], jamais un
+    /// renvoi. `timeout` borne l'appel entier. Jalon 5.
+    async fn exec_control(
+        &self,
+        kernel: &KernelId,
+        code: &ControlSnippet,
+        timeout: Duration,
+    ) -> Result<ControlReply, GatewayError>;
 }
 
 /// Ouvre une [`RuntimeSession`] à partir d'une `connectionInfo` (port

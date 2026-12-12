@@ -1,5 +1,9 @@
 //! Dépôts (ports de stockage) et entités persistées (03 §1 et §4, jalon 4).
 //!
+//! Jalon 5, lot A0 (2026-12-12) : `RunRepo` complété (nature, exécuteur
+//! figé, entrées, transitions, progression de la sortie), `ArtifactRepo`,
+//! accord d'envoi d'un projet `sensitive` ; schéma de la migration 0002.
+//!
 //! 02 §2 ne donne que les noms des dépôts (`ProjectRepo`, `PromptRepo`,
 //! `RunRepo`, `RuntimeRepo`, `UsageRepo`, `GuardEventRepo`, « voir 03 ») et
 //! 03 ne donne que le schéma : les signatures ci-dessous sont **ajoutées au
@@ -228,6 +232,11 @@ ulid_id!(
     UsageSampleId,
     "usage_sample_id"
 );
+ulid_id!(
+    /// Identifiant d'un artefact (jalon 5).
+    ArtifactId,
+    "artifact_id"
+);
 
 /// Limite maximale d'une page (EXF-IPC-004).
 pub const PAGE_LIMIT_MAX: u32 = 100;
@@ -303,6 +312,9 @@ pub struct Project {
     pub updated_at: UtcDateTime,
     /// Archivage (UTC), absent si actif.
     pub archived_at: Option<UtcDateTime>,
+    /// Accord donné au premier envoi des fichiers d'un projet `sensitive`
+    /// (ENF-PRIV-004, migration 0002) ; absent tant qu'il n'a pas été donné.
+    pub upload_consent_at: Option<UtcDateTime>,
 }
 
 /// Création d'un projet.
@@ -453,6 +465,96 @@ pub struct NewPrompt {
     pub params_schema: String,
 }
 
+/// Nature d'un run (`run.kind`, migration 0002 ; 07 §2, EXF-RUN-002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunKind {
+    /// Run demandé par l'utilisateur (prompt `code` ou `text`).
+    Main,
+    /// Exécution du prompt `setup` du projet sur un runtime.
+    Setup,
+}
+
+impl RunKind {
+    /// Toutes les valeurs.
+    pub const ALL: [Self; 2] = [Self::Main, Self::Setup];
+
+    /// Valeur stockée (`main`, `setup`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Setup => "setup",
+        }
+    }
+
+    /// Valeur lue ; `None` hors de la liste fermée.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == value)
+    }
+}
+
+/// Raison d'échec d'un run (`run.failure_reason`, liste fermée de 03 §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureReason {
+    /// `exit_code ≠ 0`.
+    ExitCode,
+    /// Durée maximale dépassée, appliquée par le lanceur (EXF-RUN-006).
+    Timeout,
+    /// Erreur de transfert non relançable, ou entrée refusée par le
+    /// lanceur (EXF-RUN-011).
+    UploadError,
+    /// Téléchargement d'un artefact impossible.
+    DownloadError,
+    /// Empreinte d'un artefact différente (EXF-ART-001).
+    ArtifactCorrupt,
+    /// Lancement impossible ou non constaté (EXF-RUN-012, EXF-RUN-015 ;
+    /// `setup` en échec, EXF-RUN-002).
+    LaunchError,
+}
+
+impl FailureReason {
+    /// Toutes les valeurs.
+    pub const ALL: [Self; 6] = [
+        Self::ExitCode,
+        Self::Timeout,
+        Self::UploadError,
+        Self::DownloadError,
+        Self::ArtifactCorrupt,
+        Self::LaunchError,
+    ];
+
+    /// Valeur stockée.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExitCode => "exit_code",
+            Self::Timeout => "timeout",
+            Self::UploadError => "upload_error",
+            Self::DownloadError => "download_error",
+            Self::ArtifactCorrupt => "artifact_corrupt",
+            Self::LaunchError => "launch_error",
+        }
+    }
+
+    /// Valeur lue ; `None` hors de la liste fermée.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == value)
+    }
+}
+
+/// Version de l'exécuteur figée par un run d'un prompt `text`
+/// (`run.executor_prompt_id`, `run.executor_version`, migration 0002 ;
+/// EXF-DAT-002 appliqué à l'exécuteur).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunExecutor {
+    /// Prompt `code` exécuteur du projet.
+    pub prompt_id: PromptId,
+    /// Version figée.
+    pub version: u32,
+}
+
 /// Run (03 §4, table `run`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Run {
@@ -466,12 +568,16 @@ pub struct Run {
     pub prompt_version: u32,
     /// Runtime.
     pub runtime_id: RuntimeId,
+    /// Nature (`main` ou `setup`).
+    pub kind: RunKind,
+    /// Exécuteur figé (prompt `text` seulement).
+    pub executor: Option<RunExecutor>,
     /// Paramètres (JSON).
     pub params_json: String,
     /// État (03 §3.3).
     pub state: RunState,
-    /// Raison d'échec.
-    pub failure_reason: Option<String>,
+    /// Raison d'échec (état `failed` seulement).
+    pub failure_reason: Option<FailureReason>,
     /// Code de sortie.
     pub exit_code: Option<i64>,
     /// Création (UTC).
@@ -503,8 +609,166 @@ pub struct NewRun {
     pub prompt_version: u32,
     /// Runtime.
     pub runtime_id: RuntimeId,
+    /// Nature : `setup` pour un prompt `setup`, `main` sinon.
+    pub kind: RunKind,
+    /// Exécuteur figé : présent si et seulement si le prompt est `text`.
+    pub executor: Option<RunExecutor>,
     /// Paramètres (JSON).
     pub params_json: String,
+    /// Fichiers d'entrée envoyés dans `in/`, dans l'ordre d'envoi ; vide
+    /// pour un `setup` (décision n° 7 du 2026-12-12).
+    pub inputs: Vec<NewRunInput>,
+}
+
+/// Fichier d'entrée d'un run à créer (table `run_input`, migration 0002).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRunInput {
+    /// Paramètre `files` qui l'a désigné (07 §2).
+    pub param: String,
+    /// Référence d'origine, si le fichier est une référence du projet.
+    pub project_file_id: Option<ProjectFileId>,
+    /// Nom dans `in/` (un seul composant, unique dans le run).
+    pub remote_name: String,
+    /// Chemin local au lancement (donnée sensible en journal, ENF-PRIV-005).
+    pub local_path: String,
+    /// Taille au lancement.
+    pub size_bytes: u64,
+    /// SHA-256 au lancement, hexadécimal minuscule.
+    pub sha256: String,
+}
+
+/// Fichier d'entrée d'un run (table `run_input`) : ce qui a été envoyé, et
+/// ce qu'il faut recontrôler puis renvoyer après un plantage pendant
+/// l'envoi (décisions n° 6 et 13 du 2026-12-12, ENF-RES-004).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInput {
+    /// Run.
+    pub run_id: RunId,
+    /// Rang d'envoi (0, 1, …).
+    pub seq: u32,
+    /// Paramètre `files`.
+    pub param: String,
+    /// Référence d'origine (absente si elle a été retirée du projet).
+    pub project_file_id: Option<ProjectFileId>,
+    /// Nom dans `in/`.
+    pub remote_name: String,
+    /// Chemin local au lancement.
+    pub local_path: String,
+    /// Taille au lancement.
+    pub size_bytes: u64,
+    /// SHA-256 au lancement.
+    pub sha256: String,
+}
+
+/// Changement d'état d'un run, appliqué seulement si le run est encore
+/// dans l'état `from` (comparaison et écriture dans une même transaction).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunTransition {
+    /// État attendu en base.
+    pub from: RunState,
+    /// État visé ; l'arc `from → to` doit exister (03 §3.3).
+    pub to: RunState,
+    /// Raison d'échec : obligatoire vers `failed`, interdite sinon.
+    pub failure_reason: Option<FailureReason>,
+    /// Code de sortie lu dans `status.json`, s'il y en a un.
+    pub exit_code: Option<i64>,
+    /// Début (processus lancé), écrit s'il est donné.
+    pub started_at: Option<UtcDateTime>,
+    /// Fin, écrite s'il est donnée.
+    pub ended_at: Option<UtcDateTime>,
+    /// Coût estimé (décision n° 14 du 2026-12-12 : durée × taux du runtime),
+    /// écrit s'il est donné.
+    pub estimated_cu: Option<f64>,
+}
+
+/// État d'un artefact (`artifact.state`, liste fermée de 03 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArtifactState {
+    /// Lu dans `manifest.json`, pas encore téléchargé.
+    Listed,
+    /// Téléchargement en cours (fichier `.part`).
+    Downloading,
+    /// Téléchargé et empreinte concordante (EXF-DAT-004).
+    Verified,
+    /// Empreinte différente (EXF-DAT-004, EXF-ART-001).
+    Corrupt,
+    /// Téléchargement impossible, ou absent du runtime (EXF-ART-002).
+    Failed,
+}
+
+impl ArtifactState {
+    /// Toutes les valeurs.
+    pub const ALL: [Self; 5] = [
+        Self::Listed,
+        Self::Downloading,
+        Self::Verified,
+        Self::Corrupt,
+        Self::Failed,
+    ];
+
+    /// Valeur stockée.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Listed => "listed",
+            Self::Downloading => "downloading",
+            Self::Verified => "verified",
+            Self::Corrupt => "corrupt",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Valeur lue ; `None` hors de la liste fermée.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == value)
+    }
+}
+
+/// Artefact (03 §4, table `artifact`) : chemin, taille et empreintes, jamais
+/// le contenu (EXF-DAT-022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// Identifiant.
+    pub id: ArtifactId,
+    /// Run.
+    pub run_id: RunId,
+    /// Chemin relatif sous `out/`, tel que lu dans `manifest.json`.
+    pub remote_path: String,
+    /// Chemin local écrit (après confinement et suffixe, EXF-ART-003,
+    /// EXF-ART-004).
+    pub local_path: Option<String>,
+    /// Taille annoncée par le manifeste.
+    pub size_bytes: u64,
+    /// SHA-256 calculé localement (EXF-DAT-004).
+    pub sha256: Option<String>,
+    /// SHA-256 annoncé par le runtime.
+    pub remote_sha256: Option<String>,
+    /// État.
+    pub state: ArtifactState,
+}
+
+/// Artefact lu dans `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewArtifact {
+    /// Chemin relatif sous `out/`.
+    pub remote_path: String,
+    /// Taille annoncée.
+    pub size_bytes: u64,
+    /// SHA-256 annoncé (hexadécimal minuscule).
+    pub remote_sha256: Option<String>,
+}
+
+/// Mise à jour d'un artefact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactUpdate {
+    /// Nouvel état.
+    pub state: ArtifactState,
+    /// Chemin local, écrit s'il est donné.
+    pub local_path: Option<String>,
+    /// SHA-256 calculé localement, écrit s'il est donné ; obligatoire
+    /// (ici ou déjà en base) pour `verified` et `corrupt`.
+    pub sha256: Option<String>,
 }
 
 /// Source d'un relevé de solde (03 §4).
@@ -594,6 +858,15 @@ pub trait ProjectRepo: Send + Sync {
     /// `NotFound` ; `InvalidInput` si la référence appartient à un autre
     /// projet.
     async fn remove_file(&self, project: &ProjectId, id: &ProjectFileId) -> Result<(), StoreError>;
+    /// Enregistre l'accord au premier envoi d'un projet `sensitive`
+    /// (ENF-PRIV-004), à l'heure du dépôt ; un accord déjà enregistré est
+    /// gardé tel quel (idempotent). Jalon 5. L'accord est effacé par
+    /// [`ProjectRepo::update`] à chaque passage de `sensitive` de faux à
+    /// vrai (décision du 2026-12-12).
+    ///
+    /// # Errors
+    /// `NotFound`.
+    async fn record_upload_consent(&self, id: &ProjectId) -> Result<Project, StoreError>;
 }
 
 /// Prompts versionnés (EXF-PRM-001, EXF-DAT-003).
@@ -761,13 +1034,20 @@ pub trait AppStateRepo: Send + Sync {
     async fn read_closed_at(&self) -> Result<Option<UtcDateTime>, StoreError>;
 }
 
-/// Runs (EXF-DAT-002) ; les transitions d'état arrivent au jalon 5.
+/// Runs (EXF-DAT-002) ; transitions, entrées et progression de la sortie
+/// ajoutées au jalon 5 (lot A0, 2026-12-12).
 #[async_trait]
 pub trait RunRepo: Send + Sync {
-    /// Crée un run `pending` sur une version figée.
+    /// Crée un run `pending` sur une version figée, avec ses entrées
+    /// (`run_input`), dans une seule transaction.
     ///
     /// # Errors
-    /// `Constraint` (runtime ou version de prompt inexistants, EXF-DAT-002).
+    /// `Constraint` (runtime ou version de prompt inexistants, EXF-DAT-002) ;
+    /// `InvalidInput` : prompt d'un autre projet, nature incohérente avec le
+    /// prompt (`setup` ⇔ prompt `setup`), exécuteur présent sans prompt
+    /// `text` ou absent avec, exécuteur qui n'est pas un prompt `code` du
+    /// projet, entrées pour un `setup` (décision n° 7), nom d'entrée en
+    /// double ou invalide, empreinte invalide.
     async fn create(&self, new: NewRun) -> Result<Run, StoreError>;
     /// Lit un run.
     ///
@@ -783,6 +1063,86 @@ pub trait RunRepo: Send + Sync {
         project: &ProjectId,
         page: PageRequest,
     ) -> Result<Page<Run>, StoreError>;
+    /// Runs d'une version de prompt, du plus récent au plus ancien, paginés
+    /// (historique d'EXF-PRM-005).
+    ///
+    /// # Errors
+    /// `InvalidInput` (curseur).
+    async fn list_by_prompt_version(
+        &self,
+        prompt: &PromptId,
+        version: u32,
+        page: PageRequest,
+    ) -> Result<Page<Run>, StoreError>;
+    /// Runs dans un état non final (`pending`, `uploading`, `running`,
+    /// `collecting`, `cancelling`), du plus ancien au plus récent : reprise
+    /// au démarrage (EXF-RUN-008, ENF-RES-004) et places occupées par
+    /// runtime (décision n° 8 du 2026-12-12).
+    ///
+    /// # Errors
+    /// `InvalidStoredValue`, erreurs de la base.
+    async fn list_unfinished(&self) -> Result<Vec<Run>, StoreError>;
+    /// Applique `change` si le run est encore dans l'état `change.from`.
+    ///
+    /// # Errors
+    /// `NotFound` ; `InvalidInput` (arc absent de 03 §3.3, raison d'échec
+    /// manquante vers `failed` ou présente ailleurs, coût non fini ou
+    /// négatif) ; `Constraint` si l'état en base n'est plus `from`
+    /// (transition concurrente : rien n'est écrit).
+    async fn transition(&self, id: &RunId, change: RunTransition) -> Result<Run, StoreError>;
+    /// Enregistre la progression de la sortie conservée **après**
+    /// l'écriture du morceau dans `outputs.sqlite3` (décision n° 4 du
+    /// 2026-12-12) : `output_bytes_seen` ne recule jamais ;
+    /// `output_truncated` une fois vrai le reste.
+    ///
+    /// # Errors
+    /// `NotFound` ; `InvalidInput` si `bytes_seen` est inférieur à la
+    /// valeur en base.
+    async fn record_output_progress(
+        &self,
+        id: &RunId,
+        bytes_seen: u64,
+        truncated: bool,
+    ) -> Result<Run, StoreError>;
+    /// Entrées d'un run, par rang d'envoi.
+    ///
+    /// # Errors
+    /// `InvalidStoredValue`, erreurs de la base.
+    async fn inputs(&self, id: &RunId) -> Result<Vec<RunInput>, StoreError>;
+}
+
+/// Artefacts d'un run (table `artifact`, 03 §4 ; EXF-DAT-004, EXF-ART-001,
+/// EXF-ART-002). Jalon 5, lot A0.
+#[async_trait]
+pub trait ArtifactRepo: Send + Sync {
+    /// Enregistre les fichiers lus dans `manifest.json`, état `listed`,
+    /// tout ou rien.
+    ///
+    /// # Errors
+    /// `NotFound` (run) ; `InvalidInput` (chemin vide, empreinte
+    /// invalide) ; `Constraint` (chemin déjà enregistré pour ce run).
+    async fn record_listed(
+        &self,
+        run: &RunId,
+        items: Vec<NewArtifact>,
+    ) -> Result<Vec<Artifact>, StoreError>;
+    /// Met à jour l'état, le chemin local et l'empreinte calculée.
+    ///
+    /// # Errors
+    /// `NotFound` ; `InvalidInput` (empreinte invalide, `verified` ou
+    /// `corrupt` sans empreinte locale, `verified` sans chemin local).
+    async fn update(&self, id: &ArtifactId, update: ArtifactUpdate)
+    -> Result<Artifact, StoreError>;
+    /// Lit un artefact.
+    ///
+    /// # Errors
+    /// `NotFound`.
+    async fn get(&self, id: &ArtifactId) -> Result<Artifact, StoreError>;
+    /// Artefacts d'un run, par chemin distant.
+    ///
+    /// # Errors
+    /// `InvalidStoredValue`, erreurs de la base.
+    async fn list_by_run(&self, run: &RunId) -> Result<Vec<Artifact>, StoreError>;
 }
 
 /// Relevés de solde de CU (EXF-CST-005).

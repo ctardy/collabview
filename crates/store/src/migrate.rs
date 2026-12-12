@@ -23,28 +23,30 @@ pub struct Migration {
 }
 
 /// Migrations de `collabview.sqlite3`.
-pub const MAIN: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_schema",
-    sql: include_str!("../migrations/main/0001_schema.sql"),
-}];
-
-/// Migrations de `collabview.sqlite3` suivies d'une migration 2 **fictive**,
-/// réservée aux tests (`cfg(test)`, jamais dans le binaire livré) : elle
-/// donne une vraie migration 1 → 2 aux tests de EXF-DAT-011 et EXF-DAT-013.
-#[cfg(test)]
-pub const MAIN_WITH_TEST_V2: &[Migration] = &[
-    MAIN[0],
+pub const MAIN: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_schema",
+        sql: include_str!("../migrations/main/0001_schema.sql"),
+    },
+    // Jalon 5, lot A0 (décisions du 2026-12-12, 03 §4) : nature et
+    // exécuteur du run, `run_input`, accord d'envoi, `remote_cleanup_failed`.
     Migration {
         version: 2,
-        name: "test_only_v2",
-        sql: "CREATE TABLE test_only_v2 (x INTEGER NOT NULL);",
+        name: "0002_runs",
+        sql: include_str!("../migrations/main/0002_runs.sql"),
     },
 ];
 
-/// Comme [`MAIN_WITH_TEST_V2`], avec une migration 2 **lente** (réservée
-/// aux tests) : elle écrit des millions de lignes, le temps de tuer le
-/// processus au milieu.
+/// Migration 0001 seule, réservée aux tests (`cfg(test)`) : base en
+/// version 1, point de départ des tests de la migration 0002 (EXF-DAT-011,
+/// EXF-DAT-013).
+#[cfg(test)]
+pub const MAIN_V1: &[Migration] = &[MAIN[0]];
+
+/// Migration 0001 suivie d'une migration 2 **lente et fictive** (réservée
+/// aux tests, jamais dans le binaire livré) : elle écrit des millions de
+/// lignes, le temps de tuer le processus au milieu.
 #[cfg(test)]
 pub const MAIN_WITH_TEST_SLOW_V2: &[Migration] = &[
     MAIN[0],
@@ -65,7 +67,7 @@ pub const OUTPUTS: &[Migration] = &[Migration {
 }];
 
 /// Version de schéma de `collabview.sqlite3` connue de cette application.
-pub const MAIN_SCHEMA_VERSION: i64 = 1;
+pub const MAIN_SCHEMA_VERSION: i64 = 2;
 /// Version de schéma de `outputs.sqlite3` connue de cette application.
 pub const OUTPUTS_SCHEMA_VERSION: i64 = 1;
 

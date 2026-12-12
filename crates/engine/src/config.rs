@@ -63,7 +63,7 @@ H100 = 18.05
 
 [runs]
 max_parallel_per_runtime = 1
-max_input_file_gib = 4
+max_input_file_gib = 4         # 1 à 1024 Gio (EXF-COL-012)
 
 [retention]
 run_output_days = 180
@@ -972,6 +972,15 @@ fn validate_ranges(effective: &toml::Table) -> Result<(), ConfigError> {
                     .contains(i) =>
             {
                 Err(invalid(key, "entre 1 et 10 créations (EXF-RTM-011)", value))
+            }
+            // EXF-COL-012 (décision du 2026-12-12) : 0 refuserait tout
+            // fichier non vide.
+            ("runs.max_input_file_gib", V::Integer(i))
+                if !(i64::from(crate::inputs::MAX_INPUT_FILE_GIB_BOUNDS.0)
+                    ..=i64::from(crate::inputs::MAX_INPUT_FILE_GIB_BOUNDS.1))
+                    .contains(i) =>
+            {
+                Err(invalid(key, "entre 1 et 1024 Gio (EXF-COL-012)", value))
             }
             ("runtimes.burst_window_min", V::Integer(i))
                 if !(i64::from(BURST_WINDOW_MIN_BOUNDS.0)

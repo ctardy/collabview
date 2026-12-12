@@ -69,24 +69,16 @@ pub trait ColabControl: Send + Sync {            // API REST officielle
     async fn list_runtimes(&self) -> Result<Vec<RemoteRuntime>, ColabError>;
     async fn delete_runtime(&self, name: &RuntimeName) -> Result<(), ColabError>; // allowMissing=true
 }
-#[async_trait]
-pub trait RuntimeGateway: Send + Sync {          // Jupyter d'un runtime
-    async fn upload(&self, rt: &RuntimeName, path: &RemotePath, src: LocalFile, progress: ProgressSink) -> Result<(), GatewayError>;
-    async fn read_range(&self, rt: &RuntimeName, path: &RemotePath, from: u64, max: u64) -> Result<Bytes, GatewayError>;
-    async fn download(&self, rt: &RuntimeName, path: &RemotePath, dst: &LocalPath, progress: ProgressSink) -> Result<FileDigest, GatewayError>;
-    async fn list_dir(&self, rt: &RuntimeName, path: &RemotePath) -> Result<Vec<RemoteEntry>, GatewayError>;
-    async fn delete(&self, rt: &RuntimeName, path: &RemotePath) -> Result<(), GatewayError>;
-    // Contrat d'EXF-COL-007 (v0.6 ; WebSocket du noyau non fiable, constaté le 2026-12-11 (CONNAISSANCES), 04 §3.1) :
-    // une connexion neuve par appel, kernel_info avant execute_request ; réessai borné seulement AVANT l'envoi
-    // d'execute_request. Après l'envoi, coupure ou délai dépassé → Err(GatewayError::OutcomeUnknown), jamais
-    // de renvoi par la passerelle ; l'appelant vérifie par fichiers (EXF-RUN-015).
-    async fn exec_control(&self, rt: &RuntimeName, code: &ControlSnippet, timeout: Duration) -> Result<ControlReply, GatewayError>;
-}
-// Ajoutés au lot 2b-1 (décision du 2026-12-11, EXF-COL-006) : une session liée à UNE connectionInfo
-// (URL et jeton court), jamais modifiée. Le RuntimeSupervisor en ouvre une neuve après chaque
-// rafraîchissement du jeton court ; une requête en cours garde la sienne. La session est en lecture
-// seule jusqu'au jalon de chaque opération : chaque autre opération de RuntimeGateway y entre avec
-// le jalon qui l'exige.
+// Serveur Jupyter d'un runtime (04 §3). Ajouté au lot 2b-1 (décision du 2026-12-11, EXF-COL-006) :
+// une session liée à UNE connectionInfo (URL et jeton court), jamais modifiée. Le RuntimeSupervisor en
+// ouvre une neuve après chaque rafraîchissement du jeton court ; une requête en cours garde la sienne.
+// Décision du 2026-12-12 (jalon 5, lot A0) : RuntimeSession est le SEUL port du serveur Jupyter ;
+// l'ancien RuntimeGateway (clé RuntimeName, sans implémentation) est retiré du code et de la spec.
+// Contrat d'EXF-COL-007 (v0.6 ; WebSocket du noyau non fiable, constaté le 2026-12-11 (CONNAISSANCES),
+// 04 §3.1) : une connexion neuve par appel d'exec_control, kernel_info avant execute_request ; réessai
+// borné seulement AVANT l'envoi d'execute_request. Après l'envoi, coupure ou délai dépassé →
+// Err(GatewayError::OutcomeUnknown), jamais de renvoi par la passerelle ; l'appelant vérifie par
+// fichiers (EXF-RUN-015).
 #[async_trait]
 pub trait RuntimeSession: Send + Sync {
     async fn list_dir(&self, path: &RemotePath) -> Result<Vec<RemoteEntry>, GatewayError>;
@@ -94,7 +86,28 @@ pub trait RuntimeSession: Send + Sync {
     // Ajouté au jalon 3 (décision du 2026-12-11) : sonde de démarrage `GET /api/status` (06 §2,
     // EXF-RTM-004, ENF-RES-012). Ok(()) sur un 200 ; tout autre statut est une GatewayError.
     async fn status(&self) -> Result<(), GatewayError>;
+    // Ajoutés au jalon 5, lot A0 (décisions du 2026-12-12) : signatures figées ; dans collabview-colab,
+    // make_dir et delete sont livrés, upload, download_range, create_kernel et exec_control rendent
+    // GatewayError::NotImplemented (RUNTIME_OP_NOT_IMPLEMENTED) jusqu'au lot qui les livre.
+    async fn make_dir(&self, path: &RemotePath) -> Result<(), GatewayError>;
+    // Envoi en flux (EXF-COL-010) : morceaux de TRANSFER_CHUNK_BYTES (8 Mio) lus à la demande dans la
+    // source, jamais le fichier entier en mémoire ; taille lue ≠ size() annoncée → LocalTransfer.
+    // Interrompu → recommencé au morceau 1 par l'appelant (EXF-COL-014). Petits fichiers de contrôle
+    // (cancel.request, in.manifest.json) : BytesSource.
+    async fn upload(&self, path: &RemotePath, src: Box<dyn UploadSource>, progress: ProgressSink) -> Result<(), GatewayError>;
+    // Lecture de la plage [from, from + len) vers le puits, par requêtes Range de 8 Mio au plus
+    // (EXF-COL-011) ; rend le nombre d'octets écrits ; longueur du corps contrôlée sans Content-Range.
+    async fn download_range(&self, path: &RemotePath, from: u64, len: u64, sink: &mut (dyn DownloadSink + Send)) -> Result<u64, GatewayError>;
+    async fn delete(&self, path: &RemotePath) -> Result<(), GatewayError>; // ENF-PRIV-003
+    // Noyau (décision n° 9) : un noyau par runtime, identifiant gardé en mémoire par l'appelant ;
+    // recréé si la poignée de main rend 404 (KernelNotFound) ; santé jamais jugée par GET /api/kernels/{id}.
+    async fn create_kernel(&self) -> Result<KernelId, GatewayError>;
+    // Contrat d'EXF-COL-007 ci-dessus, sur un noyau donné.
+    async fn exec_control(&self, kernel: &KernelId, code: &ControlSnippet, timeout: Duration) -> Result<ControlReply, GatewayError>;
 }
+// collabview_core::gateway, jalon 5 lot A0 : UploadSource { fn size(&self) -> u64; async fn next_chunk(&mut self, max: u64)
+// -> Result<Bytes, GatewayError> } ; DownloadSink { async fn write(&mut self, data: &[u8]) -> Result<(), GatewayError> } ;
+// BytesSource::new(Bytes) ; KernelId(String) ; TRANSFER_CHUNK_BYTES = 8 Mio.
 pub trait RuntimeSessionFactory: Send + Sync {
     // URL refusée par la garde réseau (ENF-COL-011) ou illisible : GatewayError::ContractViolation.
     fn open(&self, conn: &ConnectionInfo) -> Result<Arc<dyn RuntimeSession>, GatewayError>;
@@ -133,6 +146,7 @@ pub trait ProjectRepo: Send + Sync {
     async fn archive(&self, id: &ProjectId) -> Result<Project, StoreError>;
     async fn deletion_volumes(&self, id: &ProjectId) -> Result<ProjectVolumes, StoreError>; // EXF-PRJ-002
     async fn delete(&self, id: &ProjectId) -> Result<ProjectVolumes, StoreError>;           // EXF-DAT-028
+    async fn record_upload_consent(&self, id: &ProjectId) -> Result<Project, StoreError>; // ENF-PRIV-004, jalon 5 (garde le 1er accord)
     async fn add_file(&self, project: &ProjectId, file: NewProjectFile) -> Result<ProjectFile, StoreError>;
     async fn list_files(&self, project: &ProjectId) -> Result<Vec<ProjectFile>, StoreError>;
     async fn remove_file(&self, id: &ProjectFileId) -> Result<(), StoreError>;
@@ -174,6 +188,19 @@ pub trait RunRepo: Send + Sync {
     async fn create(&self, new: NewRun) -> Result<Run, StoreError>; // état pending, version figée (EXF-DAT-002)
     async fn get(&self, id: &RunId) -> Result<Run, StoreError>;
     async fn list_by_project(&self, project: &ProjectId, page: PageRequest) -> Result<Page<Run>, StoreError>;
+    // Ajoutés au jalon 5, lot A0 (décisions du 2026-12-12, 03 §3.3 et §4.1, 07 §4.2) :
+    async fn list_by_prompt_version(&self, prompt: &PromptId, version: u32, page: PageRequest) -> Result<Page<Run>, StoreError>; // EXF-PRM-005
+    async fn list_unfinished(&self) -> Result<Vec<Run>, StoreError>;          // reprise (EXF-RUN-008), places (n° 8)
+    async fn transition(&self, id: &RunId, change: RunTransition) -> Result<Run, StoreError>; // arc vérifié + comparaison sur `from`
+    async fn record_output_progress(&self, id: &RunId, bytes_seen: u64, truncated: bool) -> Result<Run, StoreError>; // jamais de recul
+    async fn inputs(&self, id: &RunId) -> Result<Vec<RunInput>, StoreError>; // table run_input, par rang d'envoi
+}
+#[async_trait]
+pub trait ArtifactRepo: Send + Sync {    // table artifact ; jalon 5, lot A0
+    async fn record_listed(&self, run: &RunId, items: Vec<NewArtifact>) -> Result<Vec<Artifact>, StoreError>; // tout ou rien
+    async fn update(&self, id: &ArtifactId, update: ArtifactUpdate) -> Result<Artifact, StoreError>; // verified/corrupt exigent sha256
+    async fn get(&self, id: &ArtifactId) -> Result<Artifact, StoreError>;
+    async fn list_by_run(&self, run: &RunId) -> Result<Vec<Artifact>, StoreError>;
 }
 #[async_trait]
 pub trait UsageRepo: Send + Sync {
@@ -270,6 +297,7 @@ type AppError = {
   - identifiant d'installation (EXF-DAT-008) : `INSTALLATION_ID_IO`, `INSTALLATION_ID_INVALID` (fichier jamais remplacé), `INSTALLATION_ID_RESET` (bandeau : nouvel identifiant alors que des données existaient).
 - Codes ajoutés au jalon 4 (décision du 2026-12-12, projets et prompts, [07](07-projets-prompts-execution.md)) : `NO_EXECUTOR` et `INPUT_CHANGED` (nommés par la spécification ; `INPUT_CHANGED` porte `project_file_id` et `reason` ∈ {`modified`, `missing`, `unreadable`}, jamais le chemin), `OUTPUT_DIR_MISSING` (projet sans dossier de sortie, EXF-PRJ-003), `ITEM_ARCHIVED` (prompt ou projet archivé, non lançable), `RUNS_NOT_AVAILABLE` (runs livrés au jalon 5 : « Lancer » reste désactivé au jalon 4), `DIFF_TOO_LARGE` (comparaison au-delà de la borne, paramètre `max`), `PROMPT_TITLE_TAKEN` (titre de prompt déjà utilisé dans le projet, à la création ou à la duplication ; variante `PromptTitleTaken` de `StoreError`), tous `user_action`.
 - Codes ajoutés au jalon 4, lot B (décision du 2026-12-12, données locales, [03](03-domaine-donnees.md) §7, [10](10-resilience-observabilite.md) §1) : `CLOCK_SKEW_TOO_LARGE` (jeton court expiré dès sa réception, encore après une seule nouvelle tentative, ENF-RES-013, `user_action`), `OUTPUT_LOST` (bandeau : sorties perdues, `outputs.sqlite3` absent ou recréé après corruption ; paramètres `cause` ∈ {`missing`, `corrupt`} et `runs`, EXF-DAT-026, EXF-DAT-027), `MAINTENANCE_FAILED` (bandeau : tâche de maintenance en échec ; paramètres `task` et `error_code`), `RECOVERY_NOT_NEEDED` et `NO_BACKUP` (récupération d'une base non corrompue, restauration sans sauvegarde, ENF-RES-006, `user_action`), `RUNTIMES_ACTIVE` (suppression des données refusée tant qu'un runtime `app` est actif, paramètre `count`, EXF-DAT-024, `user_action`), `DATA_DELETE_FAILED` (plan de suppression impossible à préparer, `fatal`). Code propre à la CLI, hors registre `ErrorCode` (jamais rendu par l'application ni à l'IPC ; décision du 2026-12-12) : `DB_MIGRATION_REQUIRED` (`delete-all` refusé, code de sortie 2 : base lisible d'un schéma plus ancien que la CLI, « lancez l'application une fois pour mettre la base à jour, puis recommencez » ; [03](03-domaine-donnees.md) §7). Ajouté le 2026-12-12 (revue du lot B, décision A) : `DATA_DELETE_IN_PROGRESS` (`runtime_create` refusé avant toute confirmation : suppression des données engagée, après sa confirmation, ou faite ; [03](03-domaine-donnees.md) §7, `user_action`).
+- Codes ajoutés au jalon 5, lot A0 (décisions du 2026-12-12, [04](04-integration-colab.md) §3, [07](07-projets-prompts-execution.md) §4.2) : `INPUT_TOO_LARGE` (nommé par EXF-COL-012 ; entrée au-delà de `runs.max_input_file_gib`, paramètres `project_file_id`, `size_bytes`, `max_bytes`, jamais le chemin ; `user_action`) ; variantes de `GatewayError` : `RUNTIME_EXEC_OUTCOME_UNKNOWN` (`OutcomeUnknown`, ci-dessus, `fatal` : jamais relancé par la passerelle), `RUNTIME_KERNEL_NOT_FOUND` (`KernelNotFound` : poignée de main en 404, le noyau est recréé par l'appelant, rien n'a été envoyé ; `retryable`), `TRANSFER_LOCAL_IO` (`LocalTransfer` : source illisible, taille lue différente de l'annonce, écriture locale impossible ; `user_action`), `RUNTIME_OP_NOT_IMPLEMENTED` (`NotImplemented`, paramètre `operation` : opération de la session pas encore livrée, jamais une valeur feinte ; `fatal`, journal `ERROR`).
 
 | ID | Niv. | Exigence | Critère d'acceptation | J |
 |---|---|---|---|---|
@@ -303,7 +331,7 @@ expensive_accelerators = ["A100", "G4", "H100"]
 T4 = 1.24
 [runs]
 max_parallel_per_runtime = 1   # EXF-RUN-007
-max_input_file_gib = 4         # EXF-COL-012
+max_input_file_gib = 4         # EXF-COL-012 ; bornes 1–1024 (décision du 2026-12-12), hors bornes → CONFIG_INVALID
 [retention]
 run_output_days = 180
 run_output_max_mib = 10        # EXF-DAT-020

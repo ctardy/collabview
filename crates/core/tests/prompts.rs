@@ -513,6 +513,7 @@ fn project(output_dir: Option<&str>, executor: Option<&str>) -> Project {
         created_at: at,
         updated_at: at,
         archived_at: None,
+        upload_consent_at: None,
     }
 }
 

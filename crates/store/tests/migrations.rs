@@ -23,7 +23,7 @@ use common::*;
 fn exf_dat_010_empty_base_reaches_latest_version() {
     let dir = tempfile::tempdir().unwrap();
     let (store, report) = open(dir.path(), &clock());
-    assert_eq!(report.main_migrations, vec![1]);
+    assert_eq!(report.main_migrations, vec![1, 2]);
     assert_eq!(report.outputs_migrations, vec![1]);
     store.close().unwrap();
 
@@ -52,7 +52,7 @@ fn exf_dat_010_each_migration_applied_once() {
     let dir = tempfile::tempdir().unwrap();
     let clock = clock();
     let (store, first) = open(dir.path(), &clock);
-    assert_eq!(first.main_migrations, vec![1]);
+    assert_eq!(first.main_migrations, vec![1, 2]);
     store.close().unwrap();
 
     let (store, second) = open(dir.path(), &clock);
@@ -395,7 +395,7 @@ fn concurrent_first_open_applies_migrations_once() {
     applied.sort_unstable();
     assert_eq!(
         applied,
-        vec![1],
+        vec![1, 2],
         "chaque migration appliquée une seule fois"
     );
 }

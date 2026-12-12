@@ -1,7 +1,8 @@
 //! Client Jupyter d'un runtime, à travers le proxy Colab (04 §3) :
 //! requêtes du jalon 1 seulement (status, contents, files avec `Range`,
-//! liste, suppression). Le noyau et la WebSocket (`exec_control`) arrivent
-//! au jalon 5 ; l'adaptateur complet du port `RuntimeGateway` (résolution
+//! liste, suppression). Le noyau et la WebSocket (`exec_control`), l'envoi
+//! en flux et le téléchargement par plage du port `RuntimeSession` arrivent
+//! au lot A du jalon 5 (d'ici là : `GatewayError::NotImplemented`) ; l'adaptateur complet du port `RuntimeSession` (résolution
 //! d'un `RuntimeName` en `connectionInfo` par le `RuntimeSupervisor`,
 //! téléchargement vérifié) arrive aux jalons 2 et 5.
 //!
@@ -22,7 +23,10 @@
 use base64::Engine as _;
 use collabview_core::SecretString;
 use collabview_core::colab::ConnectionInfo;
-use collabview_core::gateway::{GatewayError, RemoteEntry, RemoteEntryKind, RemotePath};
+use collabview_core::gateway::{
+    ControlReply, ControlSnippet, DownloadSink, GatewayError, KernelId, ProgressSink, RemoteEntry,
+    RemoteEntryKind, RemotePath, UploadSource,
+};
 use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue, RANGE};
 use reqwest::{Method, Url};
 use serde::Deserialize;
@@ -502,6 +506,59 @@ impl collabview_core::ports::RuntimeSession for JupyterClient {
     async fn status(&self) -> Result<(), GatewayError> {
         JupyterClient::status(self).await
     }
+
+    async fn make_dir(&self, path: &RemotePath) -> Result<(), GatewayError> {
+        JupyterClient::make_dir(self, path).await
+    }
+
+    async fn upload(
+        &self,
+        _path: &RemotePath,
+        _src: Box<dyn UploadSource>,
+        _progress: ProgressSink,
+    ) -> Result<(), GatewayError> {
+        Err(not_implemented(&self.host, "upload"))
+    }
+
+    async fn download_range(
+        &self,
+        _path: &RemotePath,
+        _from: u64,
+        _len: u64,
+        _sink: &mut (dyn DownloadSink + Send),
+    ) -> Result<u64, GatewayError> {
+        Err(not_implemented(&self.host, "download_range"))
+    }
+
+    async fn delete(&self, path: &RemotePath) -> Result<(), GatewayError> {
+        JupyterClient::delete(self, path).await
+    }
+
+    async fn create_kernel(&self) -> Result<KernelId, GatewayError> {
+        Err(not_implemented(&self.host, "create_kernel"))
+    }
+
+    async fn exec_control(
+        &self,
+        _kernel: &KernelId,
+        _code: &ControlSnippet,
+        _timeout: Duration,
+    ) -> Result<ControlReply, GatewayError> {
+        Err(not_implemented(&self.host, "exec_control"))
+    }
+}
+
+/// Opération du port `RuntimeSession` dont l'adaptateur réel arrive au
+/// lot A du jalon 5 (envoi en flux, téléchargement par plage, noyau et
+/// WebSocket) : erreur explicite, journalisée, jamais une valeur feinte.
+fn not_implemented(host: &str, operation: &'static str) -> GatewayError {
+    tracing::error!(
+        op = operation,
+        host,
+        error_code = "RUNTIME_OP_NOT_IMPLEMENTED",
+        "opération Jupyter non implémentée au lot A0 du jalon 5"
+    );
+    GatewayError::NotImplemented { operation }
 }
 
 /// Ouvre un [`JupyterClient`] par `connectionInfo` (port

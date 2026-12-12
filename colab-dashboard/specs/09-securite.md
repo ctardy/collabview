@@ -76,6 +76,11 @@ L'application peut traiter des données personnelles (par exemple des photos de 
 | ENF-PRIV-006 | DOIT | Le dépôt du code ne contient aucune donnée personnelle ni fichier de test tiré de données réelles ; les jeux de test utilisent des images libres ou synthétiques. | [revue] Revue + vérification CI des fichiers binaires ajoutés (liste blanche de chemins de test). | 7 |
 | ENF-PRIV-007 | DOIT | L'adresse e-mail du compte connecté est affichée dans l'application mais n'est jamais écrite dans les journaux (à aucun niveau), ni dans la configuration, ni dans le dépôt ; elle n'est conservée qu'en mémoire ou dans l'état de session prévu par la spec. | [test] Faux compte avec une adresse reconnaissable → absente de tous les journaux et fichiers écrits. Jalon 1 : test de non-journalisation (l'adresse arrive dans l'`id_token`) ; affichage au jalon 2. | 1 |
 
+Décisions du 2026-12-12 (jalon 5, lot A0, porteur du projet) :
+- **ENF-PRIV-003, « fin de la session de travail »** (n° 10) : l'application propose d'arrêter le runtime (i) à sa **fermeture** et (ii) après le **dernier run** d'un projet `sensitive` sur ce runtime (aucun autre run non terminé de ce projet). Une proposition, jamais un arrêt automatique.
+- **ENF-PRIV-003, échec de suppression** (n° 11) : un échec de suppression de `in/` ou `out/` lève le bandeau et écrit un `GuardEvent` de nature **`remote_cleanup_failed`** (détail `run_id`, `error` ; 06 §4). Nouvelle nature ajoutée par la migration 0002 ([03](03-domaine-donnees.md) §4.1), qui reconstruit `guard_event`.
+- **ENF-PRIV-004, accord enregistré** (n° 12) : colonne `project.upload_consent_at` (migration 0002), heure du premier accord ; écrite une fois par `ProjectRepo::record_upload_consent` (un nouvel accord ne change pas la date). Accord présent → plus demandé pour ce projet. **Décidé le 2026-12-12** : l'accord est **effacé à chaque passage de `sensitive` de faux à vrai** (dans la transaction de la modification du projet) et sera donc redemandé au prochain envoi ; un passage de vrai à faux, ou une modification qui laisse `sensitive` à vrai, le garde (test `partial_priv_004_consent_cleared_when_project_becomes_sensitive_again`).
+
 ## 6. Chaîne d'approvisionnement
 
 | ID | Niv. | Exigence | Critère d'acceptation | J |

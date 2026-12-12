@@ -158,6 +158,23 @@ error_codes! {
     RuntimeFileNotFound = "RUNTIME_FILE_NOT_FOUND",
     /// Refus du runtime (`collabview-colab`).
     RuntimeRejected = "RUNTIME_REJECTED",
+    // --- Jalon 5, lot A0 : passerelle d'exécution (02 §4, 04 §3.1,
+    // décisions du 2026-12-12) ---
+    /// Issue inconnue d'une exécution de contrôle : coupure ou délai
+    /// **après** l'envoi d'`execute_request` (EXF-COL-007,
+    /// `GatewayError::OutcomeUnknown`).
+    RuntimeExecOutcomeUnknown = "RUNTIME_EXEC_OUTCOME_UNKNOWN",
+    /// Noyau inconnu du runtime (404 de la poignée de main) : recréé par
+    /// l'appelant, rien n'a été envoyé (`GatewayError::KernelNotFound`).
+    RuntimeKernelNotFound = "RUNTIME_KERNEL_NOT_FOUND",
+    /// Côté local d'un transfert en échec : source illisible, taille
+    /// différente de l'annonce, écriture locale impossible
+    /// (`GatewayError::LocalTransfer`).
+    TransferLocalIo = "TRANSFER_LOCAL_IO",
+    /// Opération de la passerelle pas encore livrée (lot A0 : envoi en
+    /// flux, lecture par plage, noyau, exécution de contrôle ;
+    /// `GatewayError::NotImplemented`, paramètre `operation`).
+    RuntimeOpNotImplemented = "RUNTIME_OP_NOT_IMPLEMENTED",
     // --- Jalon 3 : pilotage (06), codes fixés par la spécification ---
     /// Nombre maximal de runtimes simultanés atteint (EXF-RTM-007).
     MaxRuntimes = "MAX_RUNTIMES",
@@ -253,6 +270,10 @@ error_codes! {
     /// Fichier d'entrée modifié ou absent depuis son ajout (EXF-PRJ-005,
     /// code fixé par la spécification ; paramètre `reason`).
     InputChanged = "INPUT_CHANGED",
+    /// Fichier d'entrée au-delà de `runs.max_input_file_gib` : refusé
+    /// avant tout envoi (EXF-COL-012, code fixé par la spécification ;
+    /// paramètres `project_file_id`, `size_bytes`, `max_bytes`).
+    InputTooLarge = "INPUT_TOO_LARGE",
     /// Projet sans dossier de sortie : aucun run lançable (EXF-PRJ-003).
     OutputDirMissing = "OUTPUT_DIR_MISSING",
     /// Prompt ou projet archivé : non lançable.

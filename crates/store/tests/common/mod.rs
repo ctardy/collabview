@@ -135,7 +135,10 @@ pub async fn run(store: &Storage, project: &Project, prompt: &Prompt, rt: &Runti
             prompt_id: prompt.id.clone(),
             prompt_version: prompt.current_version,
             runtime_id: rt.clone(),
+            kind: collabview_core::repo::RunKind::Main,
+            executor: None,
             params_json: "{}".to_owned(),
+            inputs: Vec::new(),
         },
     )
     .await

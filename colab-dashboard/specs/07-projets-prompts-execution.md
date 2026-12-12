@@ -65,7 +65,8 @@ content/collabview/runs/<run_id>/in.manifest.json [{path, size, sha256}] des ent
 content/collabview/runs/<run_id>/launch.lock      témoin de lancement, créé en mode exclusif par le code de contrôle (EXF-RUN-015)
 content/collabview/runs/<run_id>/out/             sorties (variable COLLABVIEW_OUT)
 content/collabview/runs/<run_id>/output.log       stdout + stderr fusionnés, ordre conservé
-content/collabview/runs/<run_id>/status.json      {pid, pgid, started_at} puis {exit_code, ended_at}
+content/collabview/runs/<run_id>/status.json      {pid, pgid, started_at, launcher_version} puis {outcome, exit_code, signal, ended_at} (décision n° 3 du 2026-12-12, §4.2)
+content/collabview/runs/<run_id>/cancel.request   demande d'annulation déposée par l'application (PUT contents idempotent, décision n° 2 du 2026-12-12, §4.2)
 content/collabview/runs/<run_id>/manifest.json    [{path, size, sha256}] des fichiers de out/, écrit par le lanceur
 ```
 
@@ -84,12 +85,12 @@ Le lanceur (Python, bibliothèque standard seulement) : vérifie la taille et le
 - Le code de contrôle de lancement est **idempotent par construction** : il crée `launch.lock` en mode exclusif (création qui échoue si le fichier existe) **avant** de démarrer le lanceur ; si le fichier existe déjà, il ne lance rien. Rejouer la **même** commande pour le même `run_id` ne peut donc pas lancer deux fois le run, même si une première exécution a eu lieu sans que l'application le sache.
 - La vérité sur le lancement vient des **fichiers**, lus par l'API `contents`, jamais de la réponse de la WebSocket : `launch.lock` puis `status.json` (`pid`, `pgid`).
 - Après une issue inconnue (coupure après l'envoi), l'application lit d'abord `launch.lock` : présent → le lancement a eu lieu, suivi normal (EXF-RUN-012 s'applique) ; absent → elle renvoie la même commande idempotente, avec l'attente et la borne d'ENF-COL-001 ; borne épuisée → `launch_error`.
-- L'annulation suit la même règle : la commande ne signale le groupe de processus que si `status.json` ne porte pas encore `exit_code`, et l'état `cancelled` est constaté par `status.json`, pas par la réponse de la WebSocket.
+- L'annulation ne passe pas par le noyau (**décision n° 2 du 2026-12-12**, remplace la commande d'annulation prévue en v0.6) : l'application dépose `cancel.request` par un `PUT` de l'API `contents`, idempotent (le rejouer ne change rien) ; le lanceur le cherche **toutes les secondes**, envoie `SIGTERM` au groupe de processus, puis `SIGKILL` 10 s après s'il vit encore, et écrit l'issue dans `status.json` (`outcome = cancelled`, `signal`). L'état `cancelled` est constaté par `status.json`, jamais par une réponse du runtime (EXF-RUN-005, EXF-RUN-015).
 
 ```mermaid
 sequenceDiagram
   participant W as RunWorker
-  participant G as RuntimeGateway
+  participant G as RuntimeSession
   participant R as Runtime (Jupyter)
   W->>G: upload launcher (si absent), main.py, in/*
   W->>G: exec_control(« si launch.lock absent : le créer (exclusif) puis lancer launcher.py <run_dir> »)
@@ -123,6 +124,21 @@ sequenceDiagram
 | EXF-RUN-014 | DOIT | Les offsets de sortie sont des positions en octets dans `output.log` du runtime. Quand la conservation tronque (EXF-DAT-020), l'interface reçoit un marqueur `gap {from, to}` et affiche « n octets non conservés », avec le lien de téléchargement du journal complet (EXF-ART-006). | [test] Test : 50 Mio de sortie → un seul marqueur `gap` aux bons offsets. | 5 |
 | EXF-RUN-015 | DOIT | **Nouvelle (v0.6, constats du 2026-12-11).** Lancement et annulation sûrs malgré les coupures de la WebSocket du noyau (§4.1) : commande de lancement idempotente par création exclusive de `launch.lock` avant le démarrage du lanceur ; vérité lue dans `launch.lock` et `status.json` par l'API `contents`, jamais dans la réponse de la WebSocket ; après une issue inconnue, lecture de `launch.lock`, puis renvoi de la **même** commande seulement s'il est absent, dans la borne d'ENF-COL-001, puis `launch_error`. Sûre que le code tourne ou non malgré une coupure (**À CONFIRMER (diagnostic n°6)**). | [test] Faux runtime, deux scénarios de coupure après `execute_request` : (a) code exécuté → `launch.lock` présent, aucun renvoi, un seul processus ; (b) code non exécuté → renvoi de la même commande, un seul processus ; (c) commande rejouée deux fois de suite → un seul lancement ; (d) coupures jusqu'à la borne → `launch_error`. Test du lanceur (ENF-COL-013) : deux exécutions concurrentes du code de contrôle sur le même `run_id` → un seul lanceur démarré. | 5 |
 
+### 4.2 Décisions du 2026-12-12 (jalon 5, lot A0)
+
+Décidées par le porteur du projet ; le lot A0 les fige dans les ports, le schéma (migration 0002, [03](03-domaine-donnees.md) §4.1) et la machine à états ([03](03-domaine-donnees.md) §3.3). Les lots suivants les implémentent.
+
+- **Statut d'ADR-008** : le mode « processus détaché » (§4.1) n'est **pas encore validé** : l'essai EXF-VAL-008 reste à faire. **Le lot B (lanceur et exécution) n'est pas fusionné avant cet essai.**
+- **Annulation** (n° 2) : voir §4.1. Le lanceur lit `cancel.request` chaque seconde ; `SIGTERM`, puis `SIGKILL` après 10 s ; issue écrite dans `status.json` (EXF-RUN-005, EXF-RUN-015). Arcs : `cancelling → cancelled` (issue `cancelled`), `cancelling → collecting` (le processus a fini de lui-même avant le signal : `status.json` porte une autre issue, collecte normale), `cancelling → interrupted` (runtime perdu). Une annulation pendant `collecting` est **refusée** : aucun arc (03 §3.3).
+- **`status.json`** (n° 3) : `outcome` ∈ {`exited`, `timeout`, `cancelled`, `upload_error`} (liste fermée), plus `signal` (signal qui a terminé le processus, absent sinon) et `launcher_version`. `exit_code` reste présent pour `exited`. Correspondance : `exited` et `exit_code = 0` → collecte puis `succeeded` si les artefacts sont vérifiés ; `exited` et `exit_code ≠ 0` → `failed`/`exit_code` ; `timeout` → `failed`/`timeout` ; `upload_error` → `failed`/`upload_error` ; `cancelled` → `cancelled`.
+- **Reprise de la sortie** (n° 4) : un morceau lu est d'abord écrit dans `outputs.sqlite3`, **puis** `run.output_bytes_seen` est avancé (`RunRepo::record_output_progress`, qui refuse tout recul). L'insertion d'un morceau est idempotente par son offset : un morceau déjà présent au même offset n'est pas dupliqué. Après un plantage entre les deux écritures, la lecture repart de `output_bytes_seen` (EXF-RUN-008).
+- **Troncature en direct** (n° 5, EXF-RUN-014) : un **seul** marqueur `gap` par run, dont les bornes avancent au fil de la troncature ; la coupe se fait aux limites de morceaux, jamais au milieu. Le décodage UTF-8 (EXF-RUN-004) se fait **à la lecture** : une séquence incomplète en fin de morceau est reportée au morceau suivant, jamais remplacée.
+- **Prompt `text` et exécuteur** (n° 6) : l'exécuteur (prompt `code` désigné) est rendu avec **ses seules valeurs par défaut** ; un paramètre requis de l'exécuteur sans `default` **bloque le lancement**, avec la raison. L'exécuteur et sa version sont figés dans le run (`run.executor_prompt_id`, `run.executor_version`). Les entrées envoyées sont enregistrées dans `run_input` (rang, paramètre, nom dans `in/`, chemin, taille, SHA-256) pour pouvoir les renvoyer après un plantage (ENF-RES-004, [10](10-resilience-observabilite.md) §1).
+- **`setup` et fichiers** (n° 7) : un paramètre de type `files` est **refusé** dans un prompt `setup` : un run `setup` n'a aucune entrée. Livré au lot A0 : refus au dépôt (`RunRepo::create` → `INVALID_INPUT`, champ `inputs`). **Décidé le 2026-12-12** : le refus se fait **au lancement** (lot B), pas à l'enregistrement du schéma, pour ne pas rendre illisibles des prompts `setup` déjà enregistrés.
+- **Runtimes admis pour un run** (n° 8) : seulement `origin = app`, créés par **cette installation** (préfixe `cv-<installation>-`), dans l'état `ready` ou `busy`. Le run `setup` occupe une place comme un run principal. Clé `runs.max_parallel_per_runtime` ([02](02-architecture.md) §5) : défaut **1** (EXF-RUN-007 : un second run attend en `pending`).
+- **Coût d'un run** (n° 14, EXF-PRM-005) : `estimated_cu` = durée du run × taux horaire du runtime. Le coût n'est **pas** réparti entre des runs parallèles du même runtime : l'interface l'affiche avec un libellé qui le dit (« coût du runtime pendant ce run, non réparti entre les runs parallèles »).
+- **Taille maximale d'une entrée** (n° 16, EXF-COL-012) : `runs.max_input_file_gib`, défaut **4 Gio**, bornes 1 à 1024 Gio (hors bornes → `CONFIG_INVALID`), à revoir après l'essai réel ; contrôlée au recontrôle des entrées (`collabview_engine::inputs::verify`), avant toute lecture du fichier et avant tout envoi : dépassement → `INPUT_TOO_LARGE` (paramètres `project_file_id`, `size_bytes`, `max_bytes`).
+
 ## 5. Artefacts
 
 | ID | Niv. | Exigence | Critère d'acceptation | J |
@@ -134,3 +150,5 @@ sequenceDiagram
 | EXF-ART-005 | DOIT | Bouton « ouvrir le dossier » (commande Rust `reveal_artifact_dir`, confinée au dossier de sortie du projet, EXF-IPC-005) et « télécharger de nouveau » par artefact. | [test] Test e2e : clic → commande appelée avec le `run_id` ; chemin hors du dossier de sortie → refus. | 5 |
 | EXF-ART-006 | PEUT | Téléchargement possible de `output.log` complet comme artefact quand la sortie conservée a été tronquée. | [test] Test : sortie tronquée → bouton présent ; téléchargement → taille = `output_bytes_seen`. | 5 |
 | EXF-ART-007 | DOIT | Marque de provenance sur chaque artefact téléchargé (objection A-15) : flux `Zone.Identifier` avec `ZoneId=3` sous Windows, attribut `com.apple.quarantine` sous macOS. Rien sous Linux (pas de mécanisme standard), ce que 09 §3 mentionne. | [test] Test par OS : après téléchargement, la marque est présente. | 5 |
+
+Décision du 2026-12-12 (n° 15, jalon 5, lot A0) : le test de propriétés d'EXF-ART-003 et le test d'EXF-ART-007 (partie pure) tournent **sous Windows et dans un job Linux de la CI** (`ubuntu-latest`, limité aux tests purs de `collabview-core` concernés, `.github/workflows/ci.yml`) ; **macOS est reporté** (cible v1 : Windows seulement). Le critère « sous Windows, macOS et Linux » est donc tenu pour Windows et Linux seulement jusqu'à nouvel ordre.

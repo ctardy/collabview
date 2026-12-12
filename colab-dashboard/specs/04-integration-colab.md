@@ -39,7 +39,7 @@ Faits du contrat qui structurent la conception :
 - `connectionInfo.url` est décrite comme « authenticated URL » : elle est traitée comme un **secret** (jamais journalisée en entier). Hôte constaté le 2026-12-11 sur 8 créations (CONNAISSANCES) : `https://<sous-domaine>.<région>.prod.r.colab.dev`, avec une région **variable** d'une création à l'autre (`us-east1`, `us-central1` observées). Le sous-domaine identifie la machine : il est masqué dans les journaux, région comprise (forme journalisée : `[REDACTED].colab.dev`). La garde réseau du binaire publié n'admet que les URL de runtime HTTPS dont l'hôte est en `*.colab.dev`, sans figer la région (ENF-COL-011).
 - Le solde de CU n'est pas exposé par l'API publique (constaté le 2026-12-11, CONNAISSANCES ; EXF-VAL-009) : le CLI officiel lit un point non documenté, que l'application n'utilise pas (ADR-005). La consommation reste **estimée** ([06](06-runtimes-couts.md)).
 
-## 3. Contrat Jupyter utilisé sur le runtime (port `RuntimeGateway`)
+## 3. Contrat Jupyter utilisé sur le runtime (port `RuntimeSession`)
 
 Toutes les requêtes portent `X-Colab-Runtime-Proxy-Token: <connectionInfo.token>` (fait sourcé, schéma `ConnectionInfo`).
 
@@ -74,7 +74,11 @@ Conséquences :
 
 **Plan B documenté** si la WebSocket n'est pas utilisable : l'outil officiel `execute_code` du point d'accès MCP `https://colaboratory.googleapis.com/mcp` (API officielle, cible `runtime`). Le choix est fait **au jalon 0** et figé dans le code ; il n'y a **pas** de bascule automatique à l'exécution. État au 2026-12-11 : la WebSocket (protocole JSON) est utilisable mais coupée de façon intermittente ; les résultats de l'étape 0 jugent le plan B « non nécessaire à ce stade ». Le choix reste **ouvert** jusqu'au diagnostic n°6 (EXF-VAL-007, Q11).
 
-L'exécution de contrôle ne sert qu'à de courtes commandes (lancer, annuler un processus) ; le suivi d'une exécution passe par des lectures de fichiers (voir [07](07-projets-prompts-execution.md) §4).
+L'exécution de contrôle ne sert qu'à de courtes commandes (lancer un processus) ; l'annulation passe par un fichier `cancel.request` (décision du 2026-12-12, [07](07-projets-prompts-execution.md) §4.1) ; le suivi d'une exécution passe par des lectures de fichiers (voir [07](07-projets-prompts-execution.md) §4).
+
+**Noyau, décision du 2026-12-12 (jalon 5, lot A0, n° 9)** : **un noyau par runtime**, créé par `RuntimeSession::create_kernel` (`POST /api/kernels`), dont l'identifiant (`KernelId`) est gardé **en mémoire** par l'appelant (jamais en base) ; chaque `exec_control` ouvre une WebSocket neuve sur ce noyau. Si la poignée de main rend **404**, la passerelle rend `GatewayError::KernelNotFound` (rien n'a été envoyé) et l'appelant **recrée** le noyau puis rejoue la commande. La santé du noyau n'est **jamais** jugée par `GET /api/kernels/{id}` (500 normal après une fermeture de WebSocket, ci-dessus). Un 404 **à corps vide** de la poignée de main peut aussi signifier un jeton du proxy refusé (§3) : **décidé le 2026-12-12**, la passerelle rafraîchit d'abord le jeton court (EXF-COL-006, une seule nouvelle tentative) et ne conclut à `KernelNotFound` que si la poignée de main rend encore 404 avec le jeton neuf.
+
+**Signatures figées au lot A0** ([02](02-architecture.md) §2) : `RuntimeSession::{make_dir, upload, download_range, delete, create_kernel, exec_control}`. Dans `collabview-colab`, `make_dir` et `delete` sont livrés ; `upload` (en flux, `UploadSource`), `download_range` (`DownloadSink`), `create_kernel` et `exec_control` rendent `RUNTIME_OP_NOT_IMPLEMENTED` jusqu'au lot qui les livre, sans aucune requête.
 
 ## 4. Erreurs
 
@@ -127,6 +131,8 @@ Le corps d'erreur Google suit `google.rpc.Status {code, message, details[ErrorIn
 | EXF-COL-012 | DOIT | Taille maximale par fichier d'entrée configurable (défaut 4 Gio) ; dépassement refusé avant tout envoi. | [test] Fichier de 4 Gio + 1 octet avec le défaut → refus `INPUT_TOO_LARGE` avant toute requête au runtime. | 5 |
 | EXF-COL-013 | DOIT | Progression émise au plus toutes les 250 ms (octets transférés, total, débit). | [test] Faux Colab, transfert de 10 s → au plus 41 événements de progression, chacun avec octets, total et débit. | 5 |
 | EXF-COL-014 | DOIT | Un envoi interrompu recommence au premier morceau (le protocole `chunk` ne permet pas la reprise partielle à notre connaissance) ; l'interruption est visible. `chunk = 1` sur un fichier existant l'**écrase** (constaté le 2026-12-11, EXF-VAL-006, CONNAISSANCES) : recommencer au morceau 1 repart donc d'un fichier vide. L'empreinte reste contrôlée sur le runtime avant exécution (EXF-RUN-011). | [test] Tests : coupure au morceau 2 → nouvel envoi complet, journal `WARN` ; réponse perdue au morceau 2 → aucun rejeu isolé du morceau, et un fichier final doublé serait détecté par EXF-RUN-011. | 5 |
+
+Décision du 2026-12-12 (jalon 5, lot A0, n° 16) : **EXF-COL-012**, défaut **4 Gio** (`runs.max_input_file_gib`, bornes **1 à 1024 Gio**, hors bornes → `CONFIG_INVALID`), à revoir après l'essai réel ; dépassement → `INPUT_TOO_LARGE` (paramètres `project_file_id`, `size_bytes`, `max_bytes`), décidé sur la taille du fichier **sans le lire**, au recontrôle des entrées (`collabview_engine::inputs::verify`), donc avant toute requête au runtime. Preuve partielle livrée (`partial_col_012_*`) ; le critère complet (aucune requête au runtime) est prouvé avec le lancement.
 
 ## 8. Faux Colab, faux runtime, faux OAuth (`collabview-testkit`)
 

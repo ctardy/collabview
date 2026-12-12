@@ -361,7 +361,10 @@ async fn create_run_refuses_prompt_of_another_project() {
             prompt_id: prompt_of_b.id.clone(),
             prompt_version: 1,
             runtime_id: rt,
+            kind: collabview_core::repo::RunKind::Main,
+            executor: None,
             params_json: "{}".to_owned(),
+            inputs: Vec::new(),
         },
     )
     .await
@@ -401,7 +404,10 @@ async fn exf_dat_002_run_references_existing_frozen_prompt_version() {
             prompt_id: pr.id.clone(),
             prompt_version: 7,
             runtime_id: rt.clone(),
+            kind: collabview_core::repo::RunKind::Main,
+            executor: None,
             params_json: "{}".to_owned(),
+            inputs: Vec::new(),
         },
     )
     .await
@@ -415,7 +421,10 @@ async fn exf_dat_002_run_references_existing_frozen_prompt_version() {
             prompt_id: pr.id.clone(),
             prompt_version: 1,
             runtime_id: collabview_core::RuntimeId::parse("absent").unwrap(),
+            kind: collabview_core::repo::RunKind::Main,
+            executor: None,
             params_json: "{}".to_owned(),
+            inputs: Vec::new(),
         },
     )
     .await

@@ -2,6 +2,8 @@
 
 Statut : **décidé (conditionnel)** le 2026-12-11 par le porteur du projet (Q12) : la décision vaut si l'essai EXF-VAL-008 du jalon 0 réussit. Jalon : 5.
 
+**Point au 2026-12-12 (jalon 5, lot A0)** : **non encore validée**, l'essai EXF-VAL-008 reste à faire. Le lot B (lanceur et exécution) n'est pas fusionné avant cet essai ([07](../07-projets-prompts-execution.md) §4.2). Annulation par fichier `cancel.request` et `status.json` étendu (`outcome`, `signal`, `launcher_version`) : décisions du même jour, même section.
+
 ## Contexte
 Le runtime est un serveur Jupyter. Les exécutions peuvent durer des heures (image → 3D) alors que le jeton court expire en ~1 h (référence MCP ; constaté le 2026-12-11 : `expireTime` ≈ création + 1 h, nouveau jeton à chaque `get` ou `list`, CONNAISSANCES) et que l'application peut être fermée ou planter. Le suivi par WebSocket du noyau perd la sortie émise pendant une déconnexion.
 

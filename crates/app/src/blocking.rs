@@ -79,8 +79,9 @@ pub(crate) fn fingerprint(path: &Path) -> std::io::Result<collabview_engine::inp
 pub(crate) fn verify(
     path: &Path,
     expected: &collabview_engine::inputs::Fingerprint,
+    max_bytes: u64,
 ) -> Result<(), collabview_engine::inputs::InputCheckError> {
-    collabview_engine::inputs::verify(path, expected)
+    collabview_engine::inputs::verify(path, expected, max_bytes)
 }
 
 /// Renommage atomique de la configuration (`ServicesInit::config_rename`,

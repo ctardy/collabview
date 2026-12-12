@@ -28,12 +28,15 @@
 //! mémoire pour `collabview-engine`, sonde Jupyter et confirmation
 //! simulées).
 //!
-//! Hors lots 1b et 1c : noyau Jupyter et WebSocket (jalon 5), table de
-//! processus du faux runtime (jalon 5).
+//! Jalon 5, lot A0 : point d'accroche [`exec::ExecHandler`] de
+//! l'exécution simulée, branché sur [`fake::FakeColab`] et sur
+//! `pilot::MemSessions`. Noyau Jupyter et WebSocket (lot A), table de
+//! processus du faux runtime (lots B et C) : à venir.
 
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod exec;
 pub mod fake;
 pub mod logs;
 #[cfg(feature = "test-fakes")]

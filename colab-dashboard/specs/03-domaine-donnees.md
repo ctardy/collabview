@@ -133,11 +133,21 @@ stateDiagram-v2
   pending --> interrupted
   uploading --> interrupted
   collecting --> interrupted
+  pending --> failed : launch_error (décision du 2026-12-12)
+  cancelling --> collecting : processus fini de lui-même avant le signal (décision du 2026-12-12)
+  cancelling --> interrupted : runtime lost / stopped (décision du 2026-12-12)
 ```
+
+**Arcs ajoutés le 2026-12-12 (jalon 5, lot A0, décisions du porteur du projet ; `collabview_core::state::RunState`, tests `exf_dat_005_*`)** :
+- `pending → failed` (`failure_reason = launch_error`) : lancement impossible avant tout envoi (par exemple `setup` en échec, EXF-RUN-002 (e)).
+- `cancelling → collecting` : `status.json` porte une issue autre que `cancelled` (le processus a fini avant le signal) ; la collecte se déroule normalement ([07](07-projets-prompts-execution.md) §4.2).
+- `cancelling → interrupted` : runtime perdu pendant l'annulation.
+- Une annulation pendant `collecting` est **refusée** : aucun arc `collecting → cancelling` ni `collecting → cancelled`.
+- Écriture en base : `RunRepo::transition` vérifie l'arc, puis l'applique seulement si l'état en base est encore l'état attendu (comparaison et écriture dans une transaction ; sinon `Constraint`, rien d'écrit). `failure_reason` est obligatoire vers `failed` et interdite ailleurs.
 
 `failure_reason` ∈ {`exit_code`, `timeout`, `upload_error`, `download_error`, `artifact_corrupt`, `launch_error`}. Au redémarrage de l'application, un run `running` dont le runtime est toujours `ready`/`busy` **reprend son suivi** (lecture du journal distant à partir du dernier octet conservé) ; sinon il passe `interrupted`.
 
-## 4. Schéma SQLite (migration 0001)
+## 4. Schéma SQLite (migration 0001 ; migration 0002 en §4.1)
 
 Fichiers : `<dossier de données de l'OS>/collabview/collabview.sqlite3` (métadonnées, sauvegardé) et `outputs.sqlite3` (morceaux de sortie, non sauvegardé, EXF-DAT-026). `PRAGMA journal_mode=WAL; foreign_keys=ON; busy_timeout=5000; auto_vacuum=INCREMENTAL`.
 
@@ -279,6 +289,43 @@ Colonnes et tables ajoutées au branchement du pilotage (2026-12-12, reportées 
 - `stopped` exige `stopped_at` (CHECK, décision du 2026-12-12) : sans date d'arrêt, le coût d'un runtime arrêté compterait jusqu'à maintenant.
 - `take_closed_at` est appelé en dernier par `Pilot::load`, après la relecture des runtimes et des événements : un échec de ces lectures laisse `closed_at` intact. Si le démarrage échoue **après** cette lecture (pilotage jamais lancé), l'heure de fermeture est perdue : le coût de la période d'arrêt est alors « inconnu » (06 §3), aucun chiffre n'est inventé.
 
+### 4.1 Migration 0002 (jalon 5, lot A0 ; décisions du 2026-12-12)
+
+Fichier `crates/store/migrations/main/0002_runs.sql`, appliqué dans une seule transaction (EXF-DAT-010) après la sauvegarde `pre-migration` (EXF-DAT-011). `run` et `project` sont **étendus** par `ALTER TABLE` (jamais reconstruits : des clés étrangères les visent) ; `guard_event` est **reconstruite** (le `CHECK` d'une colonne ne se modifie pas en SQLite), rowid recopié pour garder l'ordre d'écriture.
+
+```sql
+ALTER TABLE project ADD COLUMN upload_consent_at TEXT;          -- ENF-PRIV-004 (09 §5)
+ALTER TABLE run ADD COLUMN kind TEXT NOT NULL DEFAULT 'main' CHECK (kind IN ('main','setup'));
+ALTER TABLE run ADD COLUMN executor_prompt_id TEXT REFERENCES prompt(id);   -- prompt text : exécuteur figé
+ALTER TABLE run ADD COLUMN executor_version INTEGER              -- les deux colonnes ensemble ou aucune
+  CHECK ((executor_prompt_id IS NULL) = (executor_version IS NULL))
+  CHECK (executor_version IS NULL OR executor_version >= 1);
+-- déclencheurs : run_executor_version_exists (la paire existe dans prompt_version),
+--                run_kind_executor_frozen (nature et exécuteur non modifiables)
+CREATE TABLE run_input (
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  param TEXT NOT NULL,
+  project_file_id TEXT REFERENCES project_file(id) ON DELETE SET NULL,
+  remote_name TEXT NOT NULL CHECK (length(remote_name) BETWEEN 1 AND 255),
+  local_path TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+  sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+  PRIMARY KEY (run_id, seq), UNIQUE (run_id, remote_name)
+);
+CREATE INDEX run_unfinished ON run(state)
+  WHERE state IN ('pending','uploading','running','collecting','cancelling');
+CREATE INDEX run_by_prompt_version ON run(prompt_id, prompt_version, created_at DESC);
+-- guard_event reconstruite : kind admet en plus 'remote_cleanup_failed' (06 §4)
+```
+
+- `run.kind` : `main` (prompt `code` ou `text`) ou `setup` (prompt `setup`, EXF-RUN-002). Vérifié au dépôt : nature cohérente avec le type du prompt ; un run `setup` n'a aucune entrée ([07](07-projets-prompts-execution.md) §4.2, n° 7).
+- `run.executor_prompt_id` / `executor_version` : obligatoires pour un prompt `text` (prompt `code` du même projet, version existante), interdits sinon (EXF-PRM-004, EXF-DAT-002).
+- `run.state` et `run.failure_reason` : listes fermées de §3.3, contrôlées **par le dépôt seulement** (`RunRepo::create`, `RunRepo::transition`, relecture en `InvalidStoredValue`) : les colonnes de 0001 n'ont pas de `CHECK` et `run` n'est pas reconstruite (clés étrangères qui la visent). **Accepté le 2026-12-12.**
+- `run_input` : entrées envoyées dans `in/`, par rang d'envoi, pour les recontrôler puis les renvoyer après un plantage pendant l'envoi (ENF-RES-004, [10](10-resilience-observabilite.md) §1). `remote_name` est un seul composant (ni séparateur, ni `:`, ni `.`/`..`) ; le confinement complet d'EXF-ART-003 s'y ajoute au lancement. `local_path` n'est journalisé qu'en `DEBUG` (ENF-PRIV-005). Une référence retirée du projet laisse l'entrée, sans lien (`SET NULL`).
+- `project.upload_consent_at` : heure du premier accord d'envoi d'un projet `sensitive` ; écrite une fois (`ProjectRepo::record_upload_consent` garde le premier accord), effacée à chaque passage de `sensitive` de faux à vrai (décision du 2026-12-12, [09](09-securite.md) §5).
+- `run.output_bytes_seen` ne recule jamais (`RunRepo::record_output_progress`, [07](07-projets-prompts-execution.md) §4.2, n° 4).
+- Tests : `exf_dat_013_migration_0002_on_base_filled_by_0001_loses_nothing` (toutes les tables de 0001 identiques ligne à ligne, ordre des `GuardEvent` conservé, sauvegarde faite) et `exf_dat_013_failed_migration_0002_rolls_back_entirely` (échec au milieu → version 1, rien de 0002, base rouvrable).
+
 Lecture seule (ENF-RES-005, décidé le 2026-12-11) : un fichier `collabview.sqlite3` non inscriptible est détecté à l'ouverture. Si la base est à jour, elle est ouverte en **lecture seule explicite** : le compte rendu d'ouverture (`OpenReport.read_only`) le signale (bandeau rouge) et toute écriture, dans l'une ou l'autre base, rend `StoreError::ReadOnly` sans rien tenter. Si une migration est nécessaire, ou si `outputs.sqlite3` est absent ou à migrer (le marquage `output_lost` exigerait une écriture), l'ouverture échoue avec `StoreError::ReadOnly`. Une écriture refusée par SQLite (`SQLITE_READONLY`) rend aussi `StoreError::ReadOnly`. L'échec d'ouverture est voulu : ouvrir sans migrer ni marquer `output_lost` masquerait une perte. La sauvegarde quotidienne (EXF-DAT-023) reste permise en lecture seule, car elle écrit dans `backups/` sans modifier la base (décisions validées le 2026-12-11).
 
 ## 5. Migrations
@@ -313,7 +360,7 @@ Règles de mise en œuvre d'EXF-DAT-024, ENF-RES-006 et des tâches de maintenan
 **Base corrompue (ENF-RES-006).** « Corrompue » = ouverture refusée (`DB_CORRUPT`), `quick_check` en échec, ou `SQLITE_CORRUPT` rendu par une opération. L'interface affiche l'écran de récupération sur tout `DB_CORRUPT` (erreur ou bandeau). `data_recover` (08 §4) : confirmation native, puis pilotage arrêté **sans** arrêter les runtimes, base fermée. Restauration : la sauvegarde la plus récente est **d'abord** vérifiée (ouverture en lecture seule, `quick_check`, version de schéma au plus celle de l'application : une sauvegarde d'un schéma plus récent est refusée, `DB_TOO_NEW`) et copiée sous `collabview.sqlite3.restoring` ; **ensuite seulement** le fichier corrompu est **renommé** (`collabview.sqlite3.corrupt-<horodatage>`, jamais supprimé) et la copie prend sa place. Sauvegarde inutilisable ou copie impossible : la base corrompue reste en place, intacte, l'erreur est rendue (`DB_CORRUPT`, `DB_TOO_NEW`, `DB_IO`, `WARN`) et la récupération reste proposée (décision du 2026-12-12, revue du lot B). « Repartir d'une base vide » : fichier corrompu renommé, base vide créée à la réouverture. Puis base rouverte, bandeau `DB_CORRUPT` retiré, pilotage relancé. Base saine → `RECOVERY_NOT_NEEDED` ; restauration sans sauvegarde → `NO_BACKUP`. Précisions de la revue du lot B, passe 2 (2026-12-12) : une sauvegarde **sans schéma** (`user_version` < 1, fichier de 0 octet compris, ou tables du schéma absentes) est refusée (`DB_CORRUPT`) ; la mise de côté est **tout ou rien** : toutes les cibles sont vérifiées libres avant le premier renommage, le `-wal` et le `-shm` sont renommés **avant** la base (un `-wal` ne reste jamais seul sous le nom actif, où il serait rejoué sur la base neuve suivante), et un renommage en échec remet en place ceux déjà faits ; si la copie restaurée ne peut pas prendre la place de la base (dernier renommage), la base corrompue et ses `-wal`/`-shm` sont remis en place. Les récupérations sont **sérialisées** : après la confirmation, `recovery_needed` est revérifié sous un verrou tenu jusqu'à la réouverture ; une récupération confirmée pendant qu'une autre aboutissait est refusée (`RECOVERY_NOT_NEEDED`), jamais appliquée à la base récupérée. Base encore tenue au moment de la libérer (export en cours, `DB_LOCKED`) : la base est remise en place, le pilotage relancé, l'application reste pleinement utilisable ; après une libération réussie, le pilotage est relancé quelle que soit l'issue de la récupération.
 
 **Export (format `collabview-export`, version 1).** Destination : uniquement le sélecteur de dossier natif ouvert par Rust (application) ou `--out <DOSSIER>` (CLI) ; jamais un chemin venu de l'interface. Un **nouveau** dossier `collabview-export-<horodatage>` (format d'EXF-DAT-011) est créé dans la destination, écrit sous `.part` puis renommé ; un dossier existant n'est jamais écrasé. Le `.part` est créé de façon **exclusive** (un `.part` déjà présent, d'un autre export ou d'un tiers, fait échouer l'export sans être réutilisé ni supprimé), ses fichiers aussi (`create_new`) ; en cas d'échec, seuls les fichiers et dossiers créés par cet export sont retirés. Écriture **en flux** (décision du 2026-12-12) : chaque table est lue ligne à ligne et chaque ligne sérialisée dès sa lecture dans un tampon d'écriture ; jamais tout l'export en mémoire (seule la liste `prompt_files`, identifiant et version, l'est). Contenu :
-- `collabview-export.json` : objet `{ format: "collabview-export", format_version: 1, app_version, exported_at (RFC 3339 UTC ms), schema_version, row_counts: { <table>: n }, prompt_files: [{ prompt_id, version, path }], tables: { <table>: [ { <colonne>: valeur } ] } }`, clés dans **cet ordre** ; tables exportées, dans cet ordre : `project`, `prompt`, `prompt_version`, `project_file`, `runtime_session`, `setup_status`, `run`, `artifact`, `usage_sample`, `guard_event` ; dans une ligne, colonnes par ordre alphabétique ; `row_counts` est compté dans la même transaction et vérifié égal au nombre de lignes écrites ; valeurs SQLite telles quelles (texte, entier, réel, `null`) ; une colonne `BLOB` ou un texte non UTF-8 fait échouer l'export. L'ordre des clés et la mise en page (une ligne de table par ligne de texte) ne changent pas le contenu JSON du format v1 (précisés le 2026-12-12, export en flux) ;
+- `collabview-export.json` : objet `{ format: "collabview-export", format_version: 1, app_version, exported_at (RFC 3339 UTC ms), schema_version, row_counts: { <table>: n }, prompt_files: [{ prompt_id, version, path }], tables: { <table>: [ { <colonne>: valeur } ] } }`, clés dans **cet ordre** ; tables exportées, dans cet ordre : `project`, `prompt`, `prompt_version`, `project_file`, `runtime_session`, `setup_status`, `run`, `run_input` (schéma 2, ajoutée le 2026-12-12), `artifact`, `usage_sample`, `guard_event` ; dans une ligne, colonnes par ordre alphabétique ; `row_counts` est compté dans la même transaction et vérifié égal au nombre de lignes écrites ; valeurs SQLite telles quelles (texte, entier, réel, `null`) ; une colonne `BLOB` ou un texte non UTF-8 fait échouer l'export. L'ordre des clés et la mise en page (une ligne de table par ligne de texte) ne changent pas le contenu JSON du format v1 (précisés le 2026-12-12, export en flux) ;
 - `prompts/<prompt_id>/v<n>.txt` : le corps de chaque version de prompt ; un `prompt_id` lu en base vide ou non alphanumérique (séparateur, `..`) fait échouer l'export (jamais d'écriture hors du dossier de l'export).
 Non exportés : les tables internes `pending_output_purge` et `app_state`, et les sorties des runs (`outputs.sqlite3`, volumineuses et purgeables). Une table présente dans la base mais absente de ces deux listes **fait échouer l'export** (jamais d'export incomplet en silence). Aucun secret : la base n'en contient pas (jetons au coffre, jeton court en mémoire) ; l'export contient en revanche les données de l'utilisateur, chemins des fichiers d'entrée et dossiers de sortie compris. Lecture dans une seule transaction (instantané cohérent).
 
