@@ -677,6 +677,7 @@ dependencies = [
 name = "collabview-engine"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "collabview-core",
  "collabview-testkit",
  "fs4",

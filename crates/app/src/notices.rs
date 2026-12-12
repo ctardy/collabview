@@ -36,6 +36,9 @@ pub const RAISED_CODES: &[ErrorCode] = &[
     // (ENF-RES-012), `crate::services::pilot`.
     ErrorCode::ColabRateLimited,
     ErrorCode::RuntimeUnreachable,
+    // Nettoyage distant d'un projet `sensitive` en échec (ENF-PRIV-003),
+    // `crate::services::privacy`.
+    ErrorCode::RemoteCleanupFailed,
 ];
 
 /// Niveau d'un bandeau.

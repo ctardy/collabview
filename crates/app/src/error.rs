@@ -308,6 +308,11 @@ error_codes! {
     /// Création refusée : suppression des données engagée ou faite
     /// (décision A du 2026-12-12, EXF-DAT-024).
     DataDeleteInProgress = "DATA_DELETE_IN_PROGRESS",
+    // --- Jalon 5, lot C : confidentialité (code ajouté le 2026-12-12) ---
+    /// Suppression de `in/` ou `out/` d'un run d'un projet `sensitive` en
+    /// échec sur le runtime (ENF-PRIV-003, `GuardEvent`
+    /// `remote_cleanup_failed` ; paramètre `run_id`).
+    RemoteCleanupFailed = "REMOTE_CLEANUP_FAILED",
 }
 
 /// Champ `kind` d'`AppError` (02 §4), miroir sérialisable d'[`ErrorKind`].

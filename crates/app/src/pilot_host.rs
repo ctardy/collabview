@@ -662,7 +662,7 @@ mod tests {
                 .map(|n| ((*n).to_owned(), format!("<{n}>")))
                 .collect()
         };
-        let cases: [(&str, Vec<(String, String)>); 12] = [
+        let cases: [(&str, Vec<(String, String)>); 13] = [
             (
                 "confirm.runtime_create_expensive",
                 p(&[
@@ -712,6 +712,7 @@ mod tests {
                     "artifacts",
                 ]),
             ),
+            ("confirm.sensitive_upload", p(&["name"])),
             ("confirm.db_restore", p(&["backup", "taken_at"])),
             ("confirm.db_start_empty", p(&[])),
             (

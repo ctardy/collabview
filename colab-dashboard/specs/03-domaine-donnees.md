@@ -144,6 +144,7 @@ stateDiagram-v2
 - `cancelling → interrupted` : runtime perdu pendant l'annulation.
 - Une annulation pendant `collecting` est **refusée** : aucun arc `collecting → cancelling` ni `collecting → cancelled`.
 - Écriture en base : `RunRepo::transition` vérifie l'arc, puis l'applique seulement si l'état en base est encore l'état attendu (comparaison et écriture dans une transaction ; sinon `Constraint`, rien d'écrit). `failure_reason` est obligatoire vers `failed` et interdite ailleurs.
+- **Raison d'échec propre à l'arc** (décision D2 de la relecture du 2026-12-12, jalon 5, lot C ; `FailureReason::admitted_from`, test `exf_dat_005_failure_reason_must_match_the_arc`) : `pending → failed` n'admet que `launch_error` ; `uploading → failed` : `upload_error` (transfert non relançable) ou `launch_error` (pid jamais reçu, EXF-RUN-012, EXF-RUN-015) ; `collecting → failed` : `exit_code`, `timeout`, `upload_error` (entrée refusée par le lanceur, EXF-RUN-011), `download_error`, `artifact_corrupt`. Toute autre paire → `InvalidInput` (champ `failure_reason`), rien d'écrit.
 
 `failure_reason` ∈ {`exit_code`, `timeout`, `upload_error`, `download_error`, `artifact_corrupt`, `launch_error`}. Au redémarrage de l'application, un run `running` dont le runtime est toujours `ready`/`busy` **reprend son suivi** (lecture du journal distant à partir du dernier octet conservé) ; sinon il passe `interrupted`.
 

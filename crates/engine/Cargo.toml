@@ -32,14 +32,19 @@ time = { workspace = true, features = ["formatting", "macros"] }
 uuid = { workspace = true, features = ["v4"] }
 # Superviseur des tâches de fond (02 §3) : "rt" pour `JoinSet`, "sync"
 # pour les canaux `mpsc` bornés entre acteurs (ENF-CNC-004), "time" pour le
-# délai de grâce de l'arrêt (ENF-CNC-001).
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+# délai de grâce de l'arrêt (ENF-CNC-001) ; "fs" et "io-util" : écriture des
+# artefacts hors de l'exécuteur (fichier `.part`, jalon 5, lot C, ENF-CNC-005).
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "fs", "io-util"] }
 # `CancellationToken` racine et jetons enfants (02 §3, ENF-CNC-001).
 tokio-util.workspace = true
 # Espace libre du dossier de données (`doctor`, 10 §3).
 fs4.workspace = true
-# Empreinte SHA-256 des fichiers d'entrée référencés (EXF-PRJ-005).
+# Empreinte SHA-256 des fichiers d'entrée référencés (EXF-PRJ-005) et des
+# artefacts téléchargés (EXF-ART-001, EXF-DAT-004).
 sha2.workspace = true
+# `DownloadSink` (port asynchrone de `collabview-core`) implémenté par le
+# fichier `.part` des artefacts (jalon 5, lot C).
+async-trait.workspace = true
 
 [dev-dependencies]
 # Dossiers temporaires : les tests n'écrivent jamais dans les vrais dossiers (ENF-TST-004).

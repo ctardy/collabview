@@ -52,9 +52,11 @@ use crate::notices::{NoticeLevel, Notices};
 use crate::pilot_host;
 mod data;
 mod pilot;
+mod privacy;
 mod projects;
 
 pub use pilot::{CloseDecision, PilotInit, PilotSink};
+pub use privacy::RunCollection;
 
 use crate::views::{
     AuthStateView, AuthStatus, BalanceView, CatalogView, CheckLineView, CheckStatusView,

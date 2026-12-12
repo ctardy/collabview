@@ -40,6 +40,7 @@
 
 pub mod catalog;
 pub mod clock;
+pub mod collect;
 pub mod config;
 pub mod doctor;
 pub mod fs;
@@ -48,6 +49,7 @@ pub mod installation;
 pub mod instance;
 pub mod metrics;
 pub mod pilot;
+pub mod privacy;
 pub mod runtime;
 pub mod supervisor;
 pub mod telemetry;
