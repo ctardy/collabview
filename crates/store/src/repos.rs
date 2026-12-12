@@ -1391,6 +1391,17 @@ fn transition_run(c: &mut Connection, id: &str, t: &RunTransition) -> R<Run> {
                 format!("interdite pour passer à {}", to.as_str()),
             ));
         }
+        // Décision D2 du 2026-12-12 (03 §3.3) : raison propre à l'arc.
+        (_, Some(reason)) if !reason.admitted_from(t.from) => {
+            return Err(invalid(
+                "failure_reason",
+                format!(
+                    "{} non admise sur l'arc {} → failed (03 §3.3)",
+                    reason.as_str(),
+                    t.from.as_str()
+                ),
+            ));
+        }
         _ => {}
     }
     if let Some(cu) = t.estimated_cu

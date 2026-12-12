@@ -104,11 +104,10 @@ jobs:
   # Tests purs de `collabview-core` des chemins d'artefacts (EXF-ART-003,
   # confinement) et de la marque de provenance (EXF-ART-007, partie pure),
   # aussi sous Linux (décision n° 15 du 2026-12-12, 07 §5 ; macOS reporté).
-  # Limité à ces tests : la cible livrée reste Windows seul. Tant qu'aucun
-  # test ne correspond (livrés avec les artefacts, jalon 5), le job le
-  # signale par un avertissement visible, jamais par un succès muet.
-  # Décidé le 2026-12-12 : au lot C, l'avertissement devient une erreur
-  # (aucun test exécuté → job en échec).
+  # Limité à ces tests : la cible livrée reste Windows seul. Depuis le lot C
+  # du jalon 5 (décision du 2026-12-12), le job échoue si aucun test
+  # EXF-ART-003 ou aucun test EXF-ART-007 n'a été exécuté et réussi :
+  # jamais un succès muet.
   # req: EXF-ART-003, EXF-ART-007
   core-artifacts-linux:
     if: github.event_name != 'schedule'
@@ -125,11 +124,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out=$(cargo test --locked -p collabview-core -- exf_art_003 exf_art_007 partial_art_003 partial_art_007 2>&1)
+          out=$(cargo test --locked -p collabview-core -- exf_art_003 exf_art_004 exf_art_007 partial_art_003 partial_art_007 2>&1)
           echo "$out"
-          if ! echo "$out" | grep -qE "test result: ok\. [1-9][0-9]* passed"; then
-            echo "::warning::aucun test EXF-ART-003/007 dans collabview-core pour l'instant (livrés avec les artefacts, jalon 5)"
-          fi
+          for id in art_003 art_007; do
+            n=$(echo "$out" | grep -cE "^test [^ ]*(exf|partial)_${id}_[^ ]* \.\.\. ok$" || true)
+            if [ "$n" -eq 0 ]; then
+              echo "::error::aucun test ${id} exécuté et réussi dans collabview-core"
+              exit 1
+            fi
+            echo "${id} : ${n} test(s) réussi(s)"
+          done
 
   # Interface : TypeScript strict, lint de sécurité et de traduction,
   # tests de composants, construction, dépendances npm (verrou, avis de

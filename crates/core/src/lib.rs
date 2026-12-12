@@ -31,6 +31,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artifact_path;
 pub mod auth;
 pub mod clock;
 pub mod colab;

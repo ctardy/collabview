@@ -542,6 +542,28 @@ impl FailureReason {
     pub fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == value)
     }
+
+    /// Vrai si la raison est admise sur l'arc `from → failed` (03 §3.3,
+    /// décision D2 du 2026-12-12) : `pending` → `launch_error` ;
+    /// `uploading` → `upload_error`, `launch_error` (pid jamais reçu,
+    /// EXF-RUN-012, EXF-RUN-015) ; `collecting` → `exit_code`, `timeout`,
+    /// `upload_error` (entrée refusée par le lanceur, EXF-RUN-011),
+    /// `download_error`, `artifact_corrupt`. Aucune autre paire.
+    #[must_use]
+    pub fn admitted_from(self, from: crate::state::RunState) -> bool {
+        use crate::state::RunState;
+        match from {
+            RunState::Pending => self == Self::LaunchError,
+            RunState::Uploading => matches!(self, Self::UploadError | Self::LaunchError),
+            RunState::Collecting => !matches!(self, Self::LaunchError),
+            RunState::Running
+            | RunState::Cancelling
+            | RunState::Succeeded
+            | RunState::Failed
+            | RunState::Cancelled
+            | RunState::Interrupted => false,
+        }
+    }
 }
 
 /// Version de l'exécuteur figée par un run d'un prompt `text`

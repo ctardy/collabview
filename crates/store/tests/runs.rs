@@ -399,6 +399,79 @@ async fn exf_dat_005_run_transitions_follow_the_machine_with_compare_and_set() {
     assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
 }
 
+/// Décision D2 de la relecture du 2026-12-12 (03 §3.3) : la raison d'échec
+/// doit correspondre à l'arc. `pending → failed` : `launch_error` seule ;
+/// `uploading → failed` : `upload_error` ou `launch_error` ;
+/// `collecting → failed` : `exit_code`, `timeout`, `upload_error`,
+/// `download_error`, `artifact_corrupt`. Toute autre paire est refusée
+/// (`InvalidInput`, champ `failure_reason`), rien n'est écrit.
+#[tokio::test(flavor = "multi_thread")]
+async fn exf_dat_005_failure_reason_must_match_the_arc() {
+    use FailureReason::{
+        ArtifactCorrupt, DownloadError, ExitCode, LaunchError, Timeout, UploadError,
+    };
+    use collabview_core::state::StateMachine as _;
+    let f = fixture().await;
+    let admitted: [(RunState, &[FailureReason]); 3] = [
+        (RunState::Pending, &[LaunchError]),
+        (RunState::Uploading, &[UploadError, LaunchError]),
+        (
+            RunState::Collecting,
+            &[
+                ExitCode,
+                Timeout,
+                UploadError,
+                DownloadError,
+                ArtifactCorrupt,
+            ],
+        ),
+    ];
+    let path_to = |state: RunState| -> Vec<(RunState, RunState)> {
+        let all = [
+            (RunState::Pending, RunState::Uploading),
+            (RunState::Uploading, RunState::Running),
+            (RunState::Running, RunState::Collecting),
+        ];
+        let n = match state {
+            RunState::Pending => 0,
+            RunState::Uploading => 1,
+            _ => 3,
+        };
+        all[..n].to_vec()
+    };
+    for (from, ok) in admitted {
+        for reason in FailureReason::ALL {
+            let run = RunRepo::create(&f.store, new_run(&f.project, &f.code, &f.rt))
+                .await
+                .unwrap();
+            for (a, b) in path_to(from) {
+                RunRepo::transition(&f.store, &run.id, arc(a, b))
+                    .await
+                    .unwrap();
+            }
+            let mut t = arc(from, RunState::Failed);
+            t.failure_reason = Some(reason);
+            let got = RunRepo::transition(&f.store, &run.id, t).await;
+            if ok.contains(&reason) {
+                let run = got.unwrap();
+                assert_eq!(run.failure_reason, Some(reason));
+            } else {
+                let err = got.unwrap_err();
+                assert_eq!(
+                    invalid_field(&err),
+                    "failure_reason",
+                    "{} → failed ({})",
+                    from.as_str(),
+                    reason.as_str()
+                );
+                let unchanged = RunRepo::get(&f.store, &run.id).await.unwrap();
+                assert_eq!(unchanged.state, from, "rien d'écrit");
+                assert_eq!(unchanged.failure_reason, None);
+            }
+        }
+    }
+}
+
 /// Reprise au démarrage (EXF-RUN-008) et places par runtime (décision
 /// n° 8) : seuls les runs non finaux, du plus ancien au plus récent.
 #[tokio::test(flavor = "multi_thread")]
