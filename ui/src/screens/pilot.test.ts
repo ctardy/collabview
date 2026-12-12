@@ -52,6 +52,8 @@ const rt = (over: Partial<RuntimeView> = {}): RuntimeView => ({
 
 const list = (items: RuntimeView[], verifying = false): RuntimeListView => ({
   items,
+  next_cursor: null,
+  total: items.length,
   fetched_at: NOW,
   stale: null,
   pilot: {

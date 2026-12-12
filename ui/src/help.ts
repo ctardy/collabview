@@ -12,7 +12,17 @@ import { el } from "./ui/dom";
 const SHORTCUTS: readonly (readonly [string, string])[] = [
   ["help.shortcut.emergency", "help.shortcut.emergency.keys"],
   ["help.shortcut.help", "help.shortcut.help.keys"],
+  ["help.shortcut.new_run", "help.shortcut.new_run.keys"],
+  ["help.shortcut.search", "help.shortcut.search.keys"],
 ];
+
+/** `N` hors champ de saisie : nouveau run (ENF-ACC-002). Suit le premier
+ * lien « Lancer » actif de l'écran, sinon ouvre la liste des projets. */
+function newRun(doc: Document): void {
+  const link = doc.querySelector<HTMLAnchorElement>('a[data-action="prompt.launch"]');
+  if (link !== null) link.click();
+  else doc.defaultView?.location.assign("#/projects");
+}
 
 export function mountHelp(parent: HTMLElement, ctx: Ctx): Mounted<null> {
   const d = new Disposer();
@@ -78,6 +88,11 @@ export function mountHelp(parent: HTMLElement, ctx: Ctx): Mounted<null> {
     if (e.key === "Escape" && !dialog.hidden) {
       e.preventDefault();
       hide();
+      return;
+    }
+    if ((e.key === "n" || e.key === "N") && dialog.hidden && !e.ctrlKey && !e.altKey && !e.metaKey && !inEditable(e.target)) {
+      e.preventDefault();
+      newRun(parent.ownerDocument);
       return;
     }
     if (e.key === "?" && !e.ctrlKey && !e.altKey && !e.metaKey && !inEditable(e.target)) {

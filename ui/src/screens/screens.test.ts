@@ -53,7 +53,7 @@ const catalog = (over: Partial<CatalogView> = {}): CatalogView => ({
   ...over,
 });
 
-const runtimes = (over: Partial<RuntimeListView> = {}): RuntimeListView => ({
+const runtimes = (over: Partial<RuntimeListView> = {}): RuntimeListView => withTotal({
   items: [
     {
       id: "rt-1",
@@ -73,6 +73,11 @@ const runtimes = (over: Partial<RuntimeListView> = {}): RuntimeListView => ({
   pilot_error: null,
   ...over,
 });
+
+/** Liste sur une seule page : `total` suit les éléments (EXF-IPC-004). */
+function withTotal(v: Omit<RuntimeListView, "next_cursor" | "total"> & Partial<RuntimeListView>): RuntimeListView {
+  return { next_cursor: null, total: v.items.length, ...v };
+}
 
 const usage = (over: Partial<UsageSummary> = {}): UsageSummary => ({
   day: "2026-12-11",
@@ -624,8 +629,8 @@ describe("EXF-UI-002 (ordre des réponses)", () => {
       },
     });
     const { load } = await import("../data");
-    const a = load(f.ctx, "runtimes", () => f.ctx.api("runtime_list", {}));
-    const b = load(f.ctx, "runtimes", () => f.ctx.api("runtime_list", {}));
+    const a = load(f.ctx, "runtimes", () => f.ctx.api("runtime_list", { cursor: null, limit: 100 }));
+    const b = load(f.ctx, "runtimes", () => f.ctx.api("runtime_list", { cursor: null, limit: 100 }));
     // La plus récente arrive d'abord, l'ancienne ensuite.
     second.resolve(runtimes({ fetched_at: NOW }));
     await b;

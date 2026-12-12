@@ -44,7 +44,7 @@ const prompt = (over: Partial<PromptView> = {}): PromptView => ({
   current_version: 2,
   created_at: NOW,
   archived_at: null,
-  launch_blockers: ["OUTPUT_DIR_MISSING", "RUNS_NOT_AVAILABLE"],
+  launch_blockers: ["OUTPUT_DIR_MISSING"],
   ...over,
 });
 
@@ -168,7 +168,7 @@ describe("Projets", () => {
     expect(launch?.disabled).toBe(true);
     const list = host.querySelector(`#${launch?.getAttribute("aria-describedby") ?? "absent"}`);
     expect(list?.textContent).toContain(t("error.OUTPUT_DIR_MISSING"));
-    expect(reasons(host)).toEqual(["OUTPUT_DIR_MISSING", "RUNS_NOT_AVAILABLE"]);
+    expect(reasons(host)).toEqual(["OUTPUT_DIR_MISSING"]);
     expect(host.textContent).toContain(t("project.output.none"));
     click(host, "project.output.choose");
     await settle();
@@ -181,7 +181,7 @@ describe("Projets", () => {
   });
 
   test("partial_prm_004_text_prompt_shows_no_executor_and_executor_choices_are_code_prompts", async () => {
-    const text = prompt({ id: "t", title: "consigne", kind: "text", launch_blockers: ["NO_EXECUTOR", "RUNS_NOT_AVAILABLE"] });
+    const text = prompt({ id: "t", title: "consigne", kind: "text", launch_blockers: ["NO_EXECUTOR"] });
     const f = fakeCtx({ ...base, prompt_list: () => ({ items: [prompt(), text], next_cursor: null }) }, "fr", NOW);
     const host = screen(f, projectsScreen, ["projects", PID]);
     await settle();
@@ -369,7 +369,7 @@ describe("Éditeur de prompt", () => {
   });
 
   test("partial_prm_004_editor_launch_is_disabled_with_its_reasons", async () => {
-    const blockers: ErrorCode[] = ["NO_EXECUTOR", "RUNS_NOT_AVAILABLE"];
+    const blockers: ErrorCode[] = ["NO_EXECUTOR"];
     const f = fakeCtx({ ...editorHandlers, prompt_get: () => promptDetail(prompt({ kind: "text", launch_blockers: blockers })) }, "fr", NOW);
     const host = screen(f, promptScreen, ["prompt", PID, QID]);
     await settle();

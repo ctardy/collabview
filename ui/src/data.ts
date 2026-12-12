@@ -5,6 +5,8 @@ import type { AppError } from "./ipc/generated/AppError";
 import type { AuthStatus } from "./ipc/generated/AuthStatus";
 import type { PromptPage } from "./ipc/generated/PromptPage";
 import type { PromptView } from "./ipc/generated/PromptView";
+import type { RunStateView } from "./ipc/generated/RunStateView";
+import type { RuntimeListView } from "./ipc/generated/RuntimeListView";
 import type { AppState, Ctx, DataKey, Loadable } from "./state";
 
 type DataOf<K extends DataKey> = AppState[K] extends Loadable<infer T> ? T : never;
@@ -71,9 +73,28 @@ export const loadCatalog = (ctx: Ctx, refresh: boolean): Promise<AppError | null
 export const loadUsage = (ctx: Ctx): Promise<AppError | null> =>
   load(ctx, "usage", () => ctx.api("usage_summary", { day: localDay(ctx.now()) }));
 
-/** Runtimes, puis la consommation du jour qui en dépend. */
+/** Taille d'une page de `runtime_list` (maximum d'EXF-IPC-004). */
+const RUNTIME_PAGE = 100;
+
+/**
+ * Runtimes, **toutes** pages chargées (EXF-IPC-004 : la commande est
+ * paginée ; la barre supérieure et l'écran des runtimes montrent toute la
+ * liste), puis la consommation du jour qui en dépend. Un curseur qui ne
+ * change pas est une erreur (jamais de boucle sans fin).
+ */
 export async function loadRuntimes(ctx: Ctx): Promise<AppError | null> {
-  const e = await load(ctx, "runtimes", () => ctx.api("runtime_list", {}));
+  const e = await load(ctx, "runtimes", async () => {
+    let cursor: string | null = null;
+    let first: RuntimeListView | null = null;
+    for (;;) {
+      const page: RuntimeListView = await ctx.api("runtime_list", { cursor, limit: RUNTIME_PAGE });
+      const merged: RuntimeListView = first === null ? page : { ...first, items: [...first.items, ...page.items] };
+      first = merged;
+      if (page.next_cursor === null) return { ...merged, next_cursor: null };
+      if (page.next_cursor === cursor) throw new Error(`runtime_list : curseur inchangé (${cursor})`);
+      cursor = page.next_cursor;
+    }
+  });
   await loadUsage(ctx);
   return e;
 }
@@ -149,6 +170,22 @@ export const loadPrompt = (ctx: Ctx, promptId: string, version: number | null = 
   load(ctx, "prompt", () => ctx.api("prompt_get", { prompt_id: promptId, version }));
 
 export const loadDoctor = (ctx: Ctx): Promise<AppError | null> => load(ctx, "doctor", () => ctx.api("doctor_run", {}));
+
+/** `run_list` (jalon 5) : première page, ou page suivante (`more`). */
+export function loadRuns(ctx: Ctx, state: RunStateView | null, more = false): Promise<AppError | null> {
+  const prev = more ? ctx.store.get().runs.data : null;
+  return load(ctx, "runs", async () => {
+    const page = await ctx.api("run_list", {
+      filter: { project_id: null, state },
+      cursor: prev?.next_cursor ?? null,
+      limit: PAGE_SIZE,
+    });
+    return { items: [...(prev?.items ?? []), ...page.items], next_cursor: page.next_cursor };
+  });
+}
+
+export const loadRun = (ctx: Ctx, runId: string): Promise<AppError | null> =>
+  load(ctx, "run", () => ctx.api("run_get", { run_id: runId }));
 
 /** État des données locales (tailles, sauvegardes, intégrité). */
 export const loadDataStatus = (ctx: Ctx): Promise<AppError | null> =>

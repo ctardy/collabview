@@ -1126,3 +1126,208 @@ async fn shut(svc: Arc<AppServices>) {
     drop(svc);
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
+
+// ------------------------------------------------ Bancs (ENF-PERF-005, 004)
+
+/// Mémoire privée du processus (octets), lue par PowerShell (Windows).
+fn private_bytes() -> u64 {
+    let pid = std::process::id();
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-Process -Id {pid}).PrivateMemorySize64"),
+        ])
+        .env_remove("PSModulePath")
+        .output()
+        .expect("lancement de PowerShell");
+    assert!(out.status.success(), "PowerShell en échec");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("taille mémoire")
+}
+
+/// Abonné lent : chaque lot lui coûte `delay` (affichage en retard).
+struct SlowSink {
+    delay: Duration,
+    batches: Mutex<(u64, u64, u64)>,
+}
+
+impl OutputSink for SlowSink {
+    fn send(&self, batch: &OutputBatch) -> Result<(), String> {
+        std::thread::sleep(self.delay);
+        let mut b = self.batches.lock().unwrap();
+        b.0 += 1;
+        if batch.accelerated {
+            b.1 += 1;
+        }
+        b.2 = batch.next_offset;
+        Ok(())
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn p95(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[((v.len() as f64) * 0.95).ceil() as usize - 1]
+}
+
+/// ENF-PERF-005 (banc, `docs/evidence/ENF-PERF-005.md`) : 120 Mio écrits
+/// à 2 Mio/s pendant 60 s par l'écrivain de la sortie (`record_output`,
+/// celui du suivi des runs du lot B), plafond de 10 Mio, un abonné lent →
+/// 10 Mio conservés, un seul trou cohérent, lots fusionnés, mémoire stable
+/// à ± 20 Mio. Mesure aussi le p95 des commandes locales pendant
+/// l'écriture (ENF-PERF-004, au niveau des services). À lancer en release :
+/// `cargo test --release -p collabview-app --test runs -- --ignored --nocapture bench_`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "banc de 60 s, en release"]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+async fn bench_perf_005_120_mib_at_2_mib_per_s_keeps_10_mib_one_gap_stable_memory() {
+    const CHUNK: usize = 64 * 1024;
+    const TOTAL: usize = 120 * MIB;
+    let w = World::new();
+    let store = w.open_store().await;
+    let s = w.seed(&store, "{}", "print(1)").await;
+    World::close(store).await;
+    let app = w.launch();
+    let sink = Arc::new(SlowSink {
+        delay: Duration::from_millis(40),
+        batches: Mutex::new((0, 0, 0)),
+    });
+    app.svc
+        .run_output_subscribe(s.run.as_str(), 0, "main", sink.clone(), "bench")
+        .await
+        .unwrap();
+    let line = format!("{}\n", "b".repeat(127));
+    let chunk: Vec<u8> = line.repeat(CHUNK / line.len()).into_bytes();
+
+    // Commandes locales pendant l'écriture (ENF-PERF-004).
+    let reader = {
+        let svc = Arc::clone(&app.svc);
+        let run = s.run.clone();
+        let project = s.project.id.as_str().to_owned();
+        tokio::spawn(async move {
+            let mut lat = Vec::new();
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(58) {
+                for k in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    match k {
+                        0 => {
+                            svc.run_list(
+                                &RunListInput {
+                                    filter: RunListFilter {
+                                        project_id: Some(project.clone()),
+                                        state: None,
+                                    },
+                                    cursor: None,
+                                    limit: 50,
+                                },
+                                "bench",
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        1 => {
+                            svc.run_get(run.as_str(), "bench").await.unwrap();
+                        }
+                        _ => {
+                            svc.run_output_page(
+                                &RunOutputPageInput {
+                                    run_id: run.as_str().to_owned(),
+                                    from_offset: 0,
+                                    max_bytes: 64 * 1024,
+                                },
+                                "bench",
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            lat
+        })
+    };
+
+    let mut mem = Vec::new();
+    let start = std::time::Instant::now();
+    let mut off = 0usize;
+    let mut i = 0u64;
+    while off < TOTAL {
+        app.svc
+            .record_output(&s.run, off as u64, chunk.clone(), "bench")
+            .await
+            .unwrap();
+        off += chunk.len();
+        i += 1;
+        // 2 Mio/s : un morceau de 64 Kio toutes les 31,25 ms.
+        let due = Duration::from_micros(31_250 * i);
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            tokio::time::sleep(wait).await;
+        }
+        if i.is_multiple_of(320) {
+            mem.push(tokio::task::spawn_blocking(private_bytes).await.unwrap());
+        }
+    }
+    let wrote = start.elapsed();
+    let lat = reader.await.unwrap();
+    let caught = std::time::Instant::now();
+    while sink.batches.lock().unwrap().2 < off as u64 && caught.elapsed() < Duration::from_secs(30)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (batches, fused, last) = *sink.batches.lock().unwrap();
+    let page = app
+        .svc
+        .run_output_page(
+            &RunOutputPageInput {
+                run_id: s.run.as_str().to_owned(),
+                from_offset: 0,
+                max_bytes: 1024,
+            },
+            "bench",
+        )
+        .await
+        .unwrap();
+    let gap = page.gap.unwrap();
+    let retained = gap.from + (page.end - gap.to);
+    let (lo, hi) = (*mem.iter().min().unwrap(), *mem.iter().max().unwrap());
+    let local_p95 = p95(lat.clone());
+    let report = json!({
+        "written_mib": off / MIB,
+        "write_seconds": wrote.as_secs_f64(),
+        "rate_mib_s": (off as f64 / MIB as f64) / wrote.as_secs_f64(),
+        "end": page.end,
+        "gap": { "from": gap.from, "to": gap.to },
+        "retained_bytes": retained,
+        "batches": batches,
+        "fused_batches": fused,
+        "subscriber_caught_up_to": last,
+        "private_bytes_samples": mem,
+        "private_bytes_spread_mib": (hi - lo) as f64 / MIB as f64,
+        "local_commands": lat.len(),
+        "local_p95_ms": local_p95,
+        "local_max_ms": lat.iter().copied().fold(0.0, f64::max),
+    });
+    println!("ENF-PERF-005 {report}");
+    assert_eq!(page.end, TOTAL as u64);
+    assert_eq!(gap.from, MIB as u64, "trou après la tête de 1 Mio");
+    assert!(retained <= 10 * MIB as u64 && retained > 10 * MIB as u64 - 64 * 1024);
+    assert_eq!(last, off as u64, "abonné jamais rattrapé");
+    assert!(fused > 0, "aucun lot fusionné");
+    assert!(hi - lo <= 20 * MIB as u64, "mémoire instable : {report}");
+    assert!(
+        local_p95 <= 50.0,
+        "p95 des commandes locales > 50 ms : {report}"
+    );
+}

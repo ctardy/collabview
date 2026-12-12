@@ -78,11 +78,11 @@ nouvelle).
 | ENF-PERF-003 | Binaire principal ≤ 20 Mio | **Mesure corrigée le 2026-12-12 (jalon 4, `cargo build --release --locked`, sans `test-fakes`)** : `collabview-app.exe` 22 784 512 o (21,73 Mio) ; `collabview-cli.exe` 8 907 264 o (8,49 Mio). La valeur précédente (16 045 568 o) ne correspond plus au binaire actuel | ≤ 20 Mio chacun | **au-dessus du budget** pour `collabview-app.exe` (+1,73 Mio), encore sous le seuil d'échec de 11 §1 (+10 % : 22,0 Mio, marge 0,27 Mio) ; budget **non élargi**, dépassement signalé (point à trancher avant le jalon 7, où le contrôle `[ci]` s'applique) ; `collabview-cli.exe` tenu |
 | ENF-PERF-003 | Installateur ≤ 25 Mio, par format | aucun installateur | — | **à mesurer au jalon 7** (formats MSI / NSIS non encore produits) |
 | ENF-PERF-004 | IPC locale p95 ≤ 50 ms | jalon 4 (2026-12-12, release instrumenté, médiane de 5 p95) : `notice_list` 3,5 ms ; `settings_get` 3,4 ms ; `auth_status` 3,8 ms ; `project_list` 3,8 ms ; `data_status` 4,8 ms | ≤ 50 ms | **tenu** (`docs/evidence/ENF-PERF-004.md`) ; « pendant une écriture de sortie soutenue » : **à mesurer au jalon 5** (critère découpé, 11 §2) |
-| ENF-PERF-005 | 2 Mio/s soutenus 60 s | — | — | **à mesurer au jalon 5** (sortie en direct) |
-| ENF-PERF-006 | Interaction ≤ 100 ms pendant le flux ; ≤ 2 000 lignes | — | — | **à mesurer au jalon 5** |
+| ENF-PERF-005 | 2 Mio/s soutenus 60 s | 1,98 Mio/s, 10 Mio gardés, un trou, mémoire ± 2,8 Mio | — | **partiel** (lot D, écrivain de l'application ; de bout en bout au lot B) : `evidence/ENF-PERF-005.md` |
+| ENF-PERF-006 | Interaction ≤ 100 ms pendant le flux ; ≤ 2 000 lignes | — | — | **partiel** (lot D, test de composant Vitest ; e2e `performance.now()` à faire) |
 | ENF-PERF-007 | Page de 50 runs ≤ 100 ms avec 100 000 runs | jalon 4 (2026-12-12, release) : première page 0,53 ms ; page après 50 000 runs 8,0 ms (`collabview-store`, hors IPC : aucune commande ne liste les runs avant `run_list`, jalon 5) | ≤ 100 ms | **tenu** (`docs/evidence/ENF-PERF-007.md`) ; latence IPC d'une page lue en base (`project_list`) : `ENF-PERF-004.md` |
 | ENF-PERF-008 | Débit ≥ 80 % de `curl` | — | — | **à mesurer au jalon 5** (transferts) |
-| ENF-PERF-009 | Sortie ≤ 10 Mio par run, pages ≤ 1 Mio | — | — | `[test]` du **jalon 5** |
+| ENF-PERF-009 | Sortie ≤ 10 Mio par run, pages ≤ 1 Mio | — | — | `[test]` `enf_perf_009_*` (`crates/app/tests/runs.rs`, lot D) |
 | ENF-PERF-010 | ≤ 1 `runtimes.list` par minute au repos | 0 appel en 60 s de repos (5 lancements) | ≤ 1 / min | observé ; preuve officielle : `[test]` sur 1 h simulée, **jalon 3** |
 
 Composantes mesurées sans budget propre dans 11 §2 (elles comptent dans
