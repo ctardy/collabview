@@ -1,0 +1,45 @@
+[package]
+name = "collabview-store"
+description = "Persistance SQLite, migrations et dépôts."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Interne autorisée : collabview-core seulement (02 §2, ENF-ARC-001).
+[dependencies]
+# Ports des dépôts implémentés ici et types du domaine (02 §2).
+collabview-core.workspace = true
+# SQLite embarqué (ADR-006, "bundled" déclaré dans le Cargo.toml racine).
+rusqlite.workspace = true
+# Implémentation des ports asynchrones des dépôts (02 §2, objection A-16).
+async-trait.workspace = true
+# Réponse du thread SQLite dédié vers l'appelant asynchrone (02 §3,
+# ENF-CNC-005) : "sync" pour `oneshot`, sans exécuteur (aucun "rt").
+tokio = { workspace = true, features = ["sync"] }
+# Horodatages RFC 3339 à la milliseconde (EXF-DAT-006) : "formatting" et
+# "parsing" pour l'aller-retour texte, "macros" pour le format compilé.
+time = { workspace = true, features = ["formatting", "parsing", "macros"] }
+# Part aléatoire (80 bits) des ULID des lignes créées (03 §4 : `id` ULID).
+getrandom.workspace = true
+# `request_id` (UUID4 du `POST` de création, 03 §4) relu en base.
+uuid.workspace = true
+# `guard_event.detail_json` (objet JSON de valeurs texte, 03 §4).
+serde_json.workspace = true
+# Journaux structurés aux frontières : migrations, sauvegardes, purges,
+# corruption (10 §2).
+tracing.workspace = true
+
+[dev-dependencies]
+# Dossiers temporaires : jamais les vrais dossiers (ENF-TST-004).
+tempfile.workspace = true
+# Horloge simulée (ENF-TST-003, EXF-DAT-021, EXF-DAT-023).
+collabview-testkit.workspace = true
+# Tests asynchrones des dépôts : "macros" (`#[tokio::test]`), "rt" et
+# "rt-multi-thread" (accès concurrents réellement parallèles).
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
+# Empreinte du fichier de base avant/après refus (EXF-DAT-012).
+sha2.workspace = true
+
+[lints]
+workspace = true

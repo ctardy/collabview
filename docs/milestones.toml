@@ -1,0 +1,10 @@
+# Jalons livrés (ENF-TST-002). Le script de traçabilité
+# (`cargo xtask traceability`) échoue si une exigence DOIT d'un jalon listé
+# ici n'a pas de preuve de son type.
+#
+# Jalon 1 livré au lot 1d (2026-12-11) : toutes ses exigences DOIT ont une
+# preuve de leur type. Ajouter le jalon suivant de la même façon.
+# Jalon 1 livré le 2026-12-11 : toutes les preuves en place (lot 1d),
+# shuffle vert en CI, révocation vérifiée chez Google et correctif de la
+# reconnexion (EXF-AUTH-014) commité.
+delivered = [1]

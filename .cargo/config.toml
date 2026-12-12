@@ -1,0 +1,4 @@
+# `cargo xtask <commande>` : outils de vérification du dépôt (architecture,
+# traçabilité, workflows), voir xtask/src/main.rs.
+[alias]
+xtask = "run --locked --package xtask --"

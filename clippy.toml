@@ -1,0 +1,5 @@
+# ENF-ERR-001 : exceptions listées et justifiées.
+# Dans les tests, `unwrap`/`expect` sont la façon idiomatique de faire
+# échouer un test sur une erreur inattendue : ils ne masquent rien.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

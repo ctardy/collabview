@@ -1,0 +1,35 @@
+name: Feature request
+description: Suggest a new feature or a change of behaviour.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        collabview uses only the official Colab API and does not circumvent any limit: requests for GPU racing, keep-alive, undocumented endpoints or multiple accounts will be declined.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what prevents you from doing it today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How the application could behave. Screens, commands or examples are welcome.
+    validations:
+      required: true
+  - type: input
+    id: requirements
+    attributes:
+      label: Related requirements (optional)
+      description: Identifiers from the specification (`colab-dashboard/specs/`), for example `EXF-RUN-002`, if you know them.
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+    validations:
+      required: false

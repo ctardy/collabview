@@ -1,0 +1,476 @@
+# GitHub Actions est désactivé sur ce dépôt (décision du 2026-12-12) : ce
+# workflow ne s'exécute pas. La vérification se fait en local, avec les
+# commandes listées dans CONTRIBUTING.md (« Local verification »). Le fichier
+# est conservé tel quel : il documente la vérification attendue et reste
+# contrôlé par `cargo xtask check-workflows`.
+name: CI
+
+# Chaque job est relié aux exigences qu'il vérifie par un commentaire
+# `# req:` (matrice de traçabilité, ENF-TST-002).
+#
+# Sécurité (ENF-SUP-005, pratique LockNote) : actions épinglées par empreinte
+# de commit (version en commentaire), jeton en lecture seule, jamais
+# `pull_request_target`, `persist-credentials: false`.
+on:
+  # Pas de `pull_request` : le travail se fait sur main, sans PR ; ce
+  # déclencheur relançait le même commit (économie des minutes, 2026-12-12).
+  # À rétablir si GitHub Actions est réactivé (contributions externes, 15).
+  push:
+  schedule:
+    # Quotidien : avis de sécurité (ENF-SUP-002), tests en ordre aléatoire.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Économie des minutes (facturation) : une nouvelle exécution du même
+# workflow sur la même branche annule celle en cours (un push rapproché
+# rend la précédente inutile). Aucun job ni vérification retiré. Le type
+# d'événement fait partie du groupe : un push n'annule jamais l'exécution
+# nocturne (audit ENF-SUP-002, ordre aléatoire ENF-TST-003), ni l'inverse.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # Build, lints et tests sur les trois OS. macOS ne tourne que sur `main` et
+  # sur les tags (coût des minutes, ENF-QUA-003).
+  # L'interface est construite d'abord : l'application l'embarque à la
+  # compilation (`frontendDist`). Les types TS générés depuis Rust (ts-rs)
+  # sont comparés aux fichiers versionnés (EXF-IPC-003).
+  # Clippy y applique aussi `disallowed_methods` (API bloquantes) dans les
+  # racines de composition (ENF-CNC-005, `crates/app/clippy.toml`, `crates/cli/clippy.toml`).
+  # req: ENF-QUA-001, ENF-QUA-003, ENF-ERR-001, ENF-TST-006, EXF-IPC-003, ENF-CNC-005
+  build-test:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows seul pour le moment (décision du 2026-12-11, 00-index §9).
+        # Linux et macOS reviendront dans cette liste sur décision du porteur.
+        os: ["windows-latest"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Interface (ui/dist, embarquée par l'application)
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (lints de ENF-ERR-001 en deny)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          # Code de production de la CLI : `--all-targets` y active test-fakes
+          # (dépendance de développement sur elle-même), il faut le linter seul.
+          cargo clippy --locked -p collabview-cli --bins -- -D warnings
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Tests d'intégration de l'application (test-fakes)
+        run: |
+          cargo clippy --locked -p collabview-app --all-targets --features test-fakes -- -D warnings
+          cargo test --locked -p collabview-app --features test-fakes --lib
+          cargo test --locked -p collabview-app --features test-fakes --test pilot_app --test services --test data
+      - name: Types TS générés à jour (EXF-IPC-003)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(cargo test --locked -p collabview-app --lib -- --exact bindings::exf_ipc_003_generated_typescript_matches_committed_files 2>&1)
+          echo "$out"
+          if ! echo "$out" | grep -q "test result: ok. 1 passed"; then
+            echo "::error::comparaison des types TS générés non exécutée"
+            exit 1
+          fi
+
+  # Interface : TypeScript strict, lint de sécurité et de traduction,
+  # tests de composants, construction, dépendances npm (verrou, avis de
+  # sécurité, licences). Scripts du dépôt, sans dépendance de plus.
+  # req: ENF-QUA-002, ENF-UIS-003, ENF-SUP-003
+  ui:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Installation figée (sans scripts d'installation)
+        run: npm ci --ignore-scripts
+      - name: TypeScript strict (tsc --noEmit)
+        run: npm run typecheck
+      - name: Lint (ENF-UIS-003, ENF-I18N-001)
+        run: npm run lint
+      - name: Tests de composants (Vitest)
+        run: npm test
+      - name: Construction
+        run: npm run build
+      - name: Avis de sécurité npm
+        run: npm audit --audit-level=low
+      - name: Licences npm (liste blanche de deny.toml)
+        run: npm run licenses
+
+  # Règles d'architecture (graphe cargo metadata), commentaires des
+  # dépendances, lints et unsafe, workflows et Cargo.lock, et un test
+  # d'intégration ou e2e par mode de défaillance de 10 §1 (ENF-TST-008,
+  # convention dans xtask/src/failure_tests.rs).
+  # req: ENF-ARC-001, ENF-ARC-002, ENF-ARC-003, ENF-ARC-004, ENF-ARC-005, ENF-QUA-005, ENF-SUP-003, ENF-SUP-005, ENF-TST-008
+  repo-checks:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Architecture, dépendances, unsafe
+        run: cargo xtask check-arch
+      - name: Workflows et Cargo.lock
+        run: cargo xtask check-workflows
+      - name: Tests de panne de 10 §1 (au jalon de chaque ligne)
+        run: cargo xtask check-failure-tests
+
+  # Matrice exigence → preuve, publiée en artefact.
+  # req: ENF-TST-002
+  traceability:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Matrice de traçabilité
+        run: cargo xtask traceability --out traceability.md
+      - name: Publication de la matrice
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: traceability
+          path: traceability.md
+          if-no-files-found: error
+
+  # Le binaire release ne doit jamais contenir les doublures de test.
+  # Windows : seule cible livrée pour le moment (00-index §9).
+  # req: ENF-TST-004
+  release-features:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Interface (ui/dist, embarquée par l'application)
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Build release
+        run: cargo build --release --locked -p collabview-cli -p collabview-app
+      - name: Absence de la fonctionnalité test-fakes
+        shell: bash
+        # Arêtes normales et de build seulement : les dev-dependencies
+        # (tests) activent légitimement test-fakes et n'entrent pas dans le binaire.
+        run: |
+          : > features.txt
+          for bin in collabview-cli collabview-app; do
+            cargo tree --locked -p "$bin" -e normal,build,features --target all >> features.txt
+            # Vue inversée : seule elle montre les fonctionnalités de la crate
+            # racine (un `default = ["test-fakes"]` serait vu ici).
+            # Crates du dépôt réellement présentes dans le graphe de ce binaire
+            # (l'application ne dépend pas de collabview-colab, par exemple).
+            crates=$(cargo tree --locked -p "$bin" -e normal,build --target all --prefix none               | awk '{print $1}' | grep '^collabview-' | sort -u)
+            [ -n "$crates" ] || { echo "::error::aucune crate du dépôt trouvée pour $bin"; exit 1; }
+            for c in $crates; do
+              cargo tree --locked -p "$bin" -e normal,build,features --target all -i "$c" >> features.txt
+            done
+          done
+          if grep -q "test-fakes" features.txt; then
+            echo "::error::la fonctionnalité test-fakes est activée dans le binaire release"
+            exit 1
+          fi
+      - name: Le binaire release refuse les options de test
+        shell: bash
+        run: |
+          set +e
+          out=$(./target/release/collabview-cli --test-vault absent login 2>&1); code=$?
+          set -e
+          if ! echo "$out" | grep -q "argument inconnu : --test-vault" || [ "$code" -ne 2 ]; then
+            echo "::error::le binaire release accepte --test-vault (code $code)"
+            exit 1
+          fi
+
+  # Artefact « release instrumenté » : profil release avec test-fakes, nom
+  # distinct, bandeau « build de test » permanent ; les e2e tournent sur cet
+  # artefact ; publié comme artefact de CI, jamais comme asset de release.
+  # req: ENF-TST-010
+  instrumented:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    # Build (~12 min) + e2e (20 tests, délai de session de 150 s chacun ;
+    # hors ligne : jusqu'à 2 min de relances).
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Interface (ui/dist, embarquée par l'application)
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Build release instrumenté
+        run: cargo build --release --locked --features test-fakes -p collabview-app
+      - name: Nom distinct
+        shell: bash
+        run: |
+          mkdir instrumented
+          cp target/release/collabview-app.exe instrumented/collabview-app-instrumented.exe
+      # e2e sur l'artefact instrumenté (12 §1) : tauri-driver épinglé ;
+      # msedgedriver à la version exacte du runtime WebView2 du runner (lue,
+      # jamais supposée). Empreinte non épinglable : la version suit l'image
+      # du runner ; contrôle à la place de la signature Authenticode
+      # (Microsoft Corporation) et de la version annoncée par le binaire.
+      - name: tauri-driver
+        run: cargo install tauri-driver --version 2.2.0 --locked
+      - name: msedgedriver (version du runtime WebView2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $version = (Get-ItemProperty $key).pv
+          if (-not ($version -match '^\d+\.\d+\.\d+\.\d+$')) { throw "version WebView2 illisible : '$version'" }
+          Write-Host "Runtime WebView2 : $version"
+          $dir = Join-Path $env:RUNNER_TEMP 'edgedriver'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile "$dir\edgedriver.zip"
+          Write-Host "SHA-256 : $((Get-FileHash "$dir\edgedriver.zip" -Algorithm SHA256).Hash)"
+          Expand-Archive "$dir\edgedriver.zip" -DestinationPath $dir -Force
+          $exe = "$dir\msedgedriver.exe"
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '^CN=Microsoft Corporation,') { throw "signature de msedgedriver refusée : $($sig.Status) $($sig.SignerCertificate.Subject)" }
+          $announced = & $exe --version
+          if ($announced -notmatch [regex]::Escape($version)) { throw "msedgedriver ≠ WebView2 : $announced" }
+          "E2E_MSEDGEDRIVER=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: e2e (ENF-UIS-001, ENF-UIS-004, ENF-ACC-005, écrans du lot 2b-2b, pilotage du jalon 3 et boîtes natives)
+        # Utilisateur standard local, jamais l'administrateur élevé du runner.
+        # Preuve (CI du 2026-12-11, même binaire, même runner) : lancée par
+        # runneradmin (élevé), WebView2 applique WEBVIEW2_USER_DATA_FOLDER
+        # mais ignore WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, que msedgedriver
+        # utilise pour passer --remote-debugging-port=0 : pas de port
+        # DevTools, d'où « session not created: DevToolsActivePort file
+        # doesn't exist » au bout de 60 s. Lancée par un utilisateur standard,
+        # la ligne de commande du navigateur WebView2 porte bien
+        # --remote-debugging-port=0. C'est aussi le cas réel : l'application
+        # tourne sans élévation.
+        # Seconde condition (CI du 2026-12-12, run 48900578334) : TEMP doit
+        # être le dossier Temp du profil de cet utilisateur. msedgedriver y
+        # crée le dossier de données de WebView2 (scoped_dir) ; hors profil
+        # (C:\...\tmp), WebView2 reçoit --remote-debugging-port=0 mais
+        # n'ouvre aucun port ni DevToolsActivePort ; dans le profil, session
+        # créée en 3,5 s.
+        # Binaires copiés hors du profil de runneradmin (illisible pour cet
+        # utilisateur) ; variables posées par cmd (sinon héritées de
+        # runneradmin, accès refusé).
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $json = cargo test --locked -p collabview-app --test e2e --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw "construction des e2e : code $LASTEXITCODE" }
+          $exe = $json | ForEach-Object { $_ | ConvertFrom-Json -AsHashtable } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'e2e' -and $_.executable } | ForEach-Object { $_.executable } | Select-Object -Last 1
+          if (-not $exe) { throw 'binaire des e2e introuvable' }
+          $root = 'C:\e2e'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          icacls $root /grant 'Users:(OI)(CI)M' | Out-Null
+          Copy-Item $exe "$root\e2e.exe"
+          Copy-Item "$PWD\instrumented\collabview-app-instrumented.exe" "$root\collabview-app-instrumented.exe"
+          Copy-Item (Get-Command tauri-driver.exe).Source "$root\tauri-driver.exe"
+          Copy-Item $env:E2E_MSEDGEDRIVER "$root\msedgedriver.exe"
+          Set-Content -Encoding ascii "$root\run.cmd" @(
+            '@echo off',
+            'set USERPROFILE=C:\Users\e2erunner',
+            'set LOCALAPPDATA=C:\Users\e2erunner\AppData\Local',
+            'set APPDATA=C:\Users\e2erunner\AppData\Roaming',
+            'set TEMP=C:\Users\e2erunner\AppData\Local\Temp',
+            'set TMP=C:\Users\e2erunner\AppData\Local\Temp',
+            "set E2E_COLLABVIEW_APP=$root\collabview-app-instrumented.exe",
+            "set E2E_TAURI_DRIVER=$root\tauri-driver.exe",
+            "set E2E_MSEDGEDRIVER=$root\msedgedriver.exe",
+            "`"$root\e2e.exe`" --ignored --test-threads=1 > `"$root\out.txt`" 2>&1",
+            "echo %ERRORLEVEL% > `"$root\code.txt`""
+          )
+          # Mot de passe aléatoire jetable, jamais affiché ; compte supprimé
+          # en fin d'étape.
+          $pw = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object { [char]$_ }) + '!a1'
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name 'e2erunner' -Password $sec -PasswordNeverExpires | Out-Null
+          try {
+            $cred = New-Object System.Management.Automation.PSCredential('e2erunner', $sec)
+            Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -Credential $cred -LoadUserProfile -WorkingDirectory $root -Wait
+            if (-not (Test-Path 'C:\Users\e2erunner\AppData\Local\Temp')) { throw 'profil de e2erunner non créé (Temp absent)' }
+            $p = Start-Process cmd.exe -ArgumentList '/c', "$root\run.cmd" -Credential $cred -LoadUserProfile -WorkingDirectory $root -PassThru -Wait
+          } finally {
+            Remove-LocalUser -Name 'e2erunner'
+          }
+          $out = Get-Content -Raw "$root\out.txt"
+          Write-Host $out
+          $code = (Get-Content "$root\code.txt").Trim()
+          if ($p.ExitCode -ne 0 -or $code -ne '0') { throw "e2e en échec (cmd $($p.ExitCode), test $code)" }
+          if ($out -notmatch 'test result: ok\. 20 passed') {
+            Write-Host '::error::e2e non exécutés en totalité'
+            exit 1
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: collabview-app-instrumented
+          path: instrumented/collabview-app-instrumented.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # Vrai coffre Windows (Gestionnaire d'identifiants), sous un service de test
+  # distinct : persistance entre deux processus.
+  # req: ENF-AUTH-005
+  vault-windows:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Tests du vrai coffre
+        run: cargo test --locked -p collabview-auth --test vault -- --ignored --exact enf_auth_005_real_vault_persists_across_two_processes
+
+  # Licences, interdictions (OpenSSL…), sources, avis de sécurité.
+  # req: ENF-SUP-001
+  deny:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          # Options globales de cargo-deny (entrée `arguments` de l'action,
+          # défaut `--all-features`) : graphe figé par Cargo.lock (ENF-SUP-003).
+          arguments: --all-features --locked
+
+  # Avis de sécurité RustSec, à chaque push et chaque jour.
+  # req: ENF-SUP-002
+  audit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - name: Installation de cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit
+        run: cargo audit
+
+  # Tests en ordre aléatoire, 3 fois, la nuit (nécessite nightly), sur la
+  # cible livrée (Windows seul, 00-index §9). Avant les passes, la garde
+  # réseau (ENF-COL-011) est vérifiée active dans les builds de test des deux
+  # crates qui font des appels HTTP : un test qui viserait Google ou Colab
+  # échouerait à la construction du client.
+  # req: ENF-TST-003
+  shuffle:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: nightly
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Interface (ui/dist, embarquée par l'application)
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Garde réseau active dans les builds de test (ENF-COL-011)
+        shell: bash
+        run: |
+          set -euo pipefail
+          check() {
+            out=$(cargo +nightly test --locked -p "$1" --test "$2" -- --exact "$3" 2>&1)
+            echo "$out"
+            if ! echo "$out" | grep -q "test result: ok. 1 passed"; then
+              echo "::error::garde réseau non vérifiée : $1 / $3"
+              exit 1
+            fi
+          }
+          check collabview-colab network_guard_logs enf_col_011_test_build_is_test_fakes
+          check collabview-colab network_guard_logs enf_col_011_test_build_factory_refuses_real_colab
+          check collabview-auth pkce_endpoints test_build_refuses_real_google_endpoints
+      - name: Tests en ordre aléatoire (3 passes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pass in 1 2 3; do
+            echo "Passe $pass"
+            cargo +nightly test --workspace --locked -- -Z unstable-options --shuffle
+          done

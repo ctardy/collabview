@@ -1,0 +1,70 @@
+[package]
+name = "collabview-cli"
+description = "Interface en ligne de commande de collabview (doctor, login, logout, export, stop-all, delete-all)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Doublures des tests de bout en bout (fonctionnalité `test-fakes`).
+path = "src/lib.rs"
+
+[[bin]]
+name = "collabview-cli"
+path = "src/main.rs"
+
+[features]
+# Tests de bout en bout du binaire seulement (ENF-TST-004) : options
+# `--test-oauth-url` (faux OAuth sur 127.0.0.1) et `--test-vault` (coffre de
+# test sur fichier). Activée par la dev-dependency sur la crate elle-même ;
+# absente de `cargo build --release` (job CI `release-features`).
+test-fakes = ["collabview-auth/test-fakes", "collabview-colab/test-fakes"]
+
+# Racine de composition (02 §2). Commandes du lot 1c : `login`, `logout`.
+[dependencies]
+# Types du domaine (états de connexion, secrets).
+collabview-core.workspace = true
+# Configuration, journaux, horloge réelle, dossiers privés, verrou d'instance.
+collabview-engine.workspace = true
+# Connexion OAuth et coffre du système.
+collabview-auth.workspace = true
+# Client de l'API Colab : lignes distantes de `doctor` (10 §3).
+collabview-colab.workspace = true
+# Journal `WARN` de `doctor` quand le coffre est inaccessible.
+tracing.workspace = true
+# Exécuteur de la CLI (02 §3 : « la CLI crée le sien ») : "rt" (fil
+# unique), "net" (écoute de bouclage), "time" (délais), "sync" (relais du
+# texte collé).
+tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }
+# Dossiers de configuration et de données de l'OS (02 §5).
+directories.workspace = true
+# Rapport `doctor --json` (EXF-DIAG-001) ; corps des faux dans les tests.
+serde_json.workspace = true
+# Base locale : `export` et `delete-all` (EXF-DAT-024), tailles de la ligne
+# `database` de `doctor` (EXF-DAT-025, sans ouvrir la base).
+collabview-store.workspace = true
+
+[dev-dependencies]
+# La crate elle-même avec `test-fakes` : le binaire lancé par les tests de
+# bout en bout (`CARGO_BIN_EXE_collabview-cli`) accepte les options de test.
+collabview-cli = { path = ".", features = ["test-fakes"] }
+# OAuth avec `test-fakes` : points d'accès du faux OAuth (127.0.0.1).
+collabview-auth = { workspace = true, features = ["test-fakes"] }
+# Client Colab avec `test-fakes` : session complète contre le faux Colab
+# (ENF-SEC-001, ENF-RES-002).
+collabview-colab = { workspace = true, features = ["test-fakes"] }
+# Faux OAuth, faux coffre, faux Colab, horloge simulée.
+collabview-testkit = { workspace = true, features = ["test-fakes"] }
+# Tests asynchrones ; "rt-multi-thread" : le faux OAuth répond pendant
+# qu'un fil attend le processus de la CLI.
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+# Dossiers temporaires (ENF-TST-004).
+tempfile.workspace = true
+# Navigateur de test (suivi de la redirection du faux OAuth).
+reqwest.workspace = true
+# Journal JSON en mémoire (ENF-SEC-001).
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,66 @@
+name: Bug report
+description: Report a defect in collabview (not a security vulnerability).
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. **Security vulnerabilities must not be reported here**: follow [SECURITY.md](https://github.com/ctardy/collabview/blob/main/SECURITY.md) instead.
+        Never paste an OAuth token, a client secret or personal data in this form.
+  - type: input
+    id: version
+    attributes:
+      label: collabview version
+      description: Version or commit (`git rev-parse --short HEAD`) you are running.
+      placeholder: "0.1.0 or a1b2c3d"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Windows edition and version (Settings > System > About), and the WebView2 runtime version if you know it.
+      placeholder: "Windows 11 Pro 24H2"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `collabview-cli doctor --json`
+      description: |
+        Run `collabview-cli doctor --json` and paste the full output. The report contains no secret and masks your home folder with `~` (EXF-DIAG-002). If the command itself fails, paste its error.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, starting from launching the application or the command.
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What happened instead, with the error code shown by the application if any.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines (optional)
+      description: Lines from the log files of the data folder, if useful. Check them for personal data before pasting.
+      render: text
+    validations:
+      required: false

@@ -1,0 +1,43 @@
+name: Dérive du contrat Colab
+
+# EXF-COL-005 : chaque semaine, télécharge les documents de découverte de
+# l'API Colab (v1beta et v1, publics, sans authentification : aucun appel à
+# l'API elle-même, aucun quota consommé) et échoue, avec le diff, si leur
+# contenu diffère de la copie épinglée dans crates/colab-api/contract/.
+#
+# Sécurité (ENF-SUP-005) : actions épinglées par empreinte de commit, jeton
+# en lecture seule, `persist-credentials: false`.
+on:
+  schedule:
+    # Hebdomadaire : lundi 04:23 UTC.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # req: EXF-COL-005
+  contract-drift:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Téléchargement des documents de découverte
+        run: |
+          mkdir -p "$RUNNER_TEMP/discovery"
+          for v in v1beta v1; do
+            curl --fail --silent --show-error \
+              --output "$RUNNER_TEMP/discovery/colaboratory-$v.json" \
+              "https://colaboratory.googleapis.com/\$discovery/rest?version=$v"
+          done
+      - name: Comparaison avec la copie épinglée (échec avec le diff)
+        run: cargo xtask contract-drift --fetched "$RUNNER_TEMP/discovery"

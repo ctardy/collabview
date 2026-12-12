@@ -1,0 +1,58 @@
+[package]
+name = "collabview-engine"
+description = "Services d'application de collabview : orchestration, configuration et journaux."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# Domaine et ports ; seule dépendance interne autorisée (02 §2, ENF-ARC-003).
+collabview-core.workspace = true
+# Erreurs typées de la configuration et des journaux (02 §4).
+thiserror.workspace = true
+# Structures de configuration désérialisées (02 §5).
+serde.workspace = true
+# Lecture du fichier de configuration TOML (02 §5).
+toml.workspace = true
+# Modification du fichier de configuration par l'écran Paramètres, qui garde
+# commentaires et mise en forme du fichier documenté (EXF-CFG-005, décision
+# du 2026-12-11).
+toml_edit.workspace = true
+# Émission des journaux structurés (10 §2), dont le hook de panique (ENF-ERR-004).
+tracing.workspace = true
+# Registre de spans et filtre de niveau rechargeable (ENF-OBS-003).
+tracing-subscriber.workspace = true
+# Écriture des lignes de journal JSON (10 §2).
+serde_json.workspace = true
+# Champ `ts` (UTC, RFC 3339 à la milliseconde) des journaux (10 §2) :
+# "formatting" et "macros" pour le format compilé.
+time = { workspace = true, features = ["formatting", "macros"] }
+# `session_id` tiré à chaque lancement (10 §2) : UUID version 4.
+uuid = { workspace = true, features = ["v4"] }
+# Superviseur des tâches de fond (02 §3) : "rt" pour `JoinSet`, "sync"
+# pour les canaux `mpsc` bornés entre acteurs (ENF-CNC-004), "time" pour le
+# délai de grâce de l'arrêt (ENF-CNC-001).
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+# `CancellationToken` racine et jetons enfants (02 §3, ENF-CNC-001).
+tokio-util.workspace = true
+# Espace libre du dossier de données (`doctor`, 10 §3).
+fs4.workspace = true
+# Empreinte SHA-256 des fichiers d'entrée référencés (EXF-PRJ-005).
+sha2.workspace = true
+
+[dev-dependencies]
+# Dossiers temporaires : les tests n'écrivent jamais dans les vrais dossiers (ENF-TST-004).
+tempfile.workspace = true
+# Horloge simulée (EXF-DAT-007) et capture des journaux (EXF-DAT-005,
+# ENF-CNC-001, ENF-CNC-004) ; "test-fakes" : faux `ColabControl` en
+# mémoire, sonde Jupyter et confirmation simulées du pilotage (jalon 3).
+collabview-testkit = { workspace = true, features = ["test-fakes"] }
+# Tests asynchrones du superviseur : "macros" (`#[tokio::test]`),
+# "rt-multi-thread" (tâches réellement parallèles, ENF-CNC-001).
+# "test-util" : temps tokio suspendu (`start_paused`) pour les délais de
+# création et de démarrage du pilotage (15 et 10 min) sans attente réelle.
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }
+
+[lints]
+workspace = true

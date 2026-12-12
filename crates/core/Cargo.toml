@@ -1,0 +1,28 @@
+[package]
+name = "collabview-core"
+description = "Domaine de collabview : entités, invariants et ports (traits), sans I/O."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# 02 §2 : seules dépendances non standard admises dans collabview-core :
+# async-trait, serde, thiserror, time, uuid, zeroize (vérifié par ENF-ARC-002).
+[dependencies]
+# Ports asynchrones (`#[async_trait]`, 02 §2).
+async-trait.workspace = true
+# Types d'erreur du domaine et des ports (02 §4).
+thiserror.workspace = true
+# `UtcDateTime` du port `Clock` et de `ConnectionInfo.expire_time`.
+time.workspace = true
+# `requestId` (UUID4) de `CreateRuntime` (04 §2).
+uuid.workspace = true
+# Effacement de `SecretString` à la libération (décision du 2026-12-11).
+zeroize.workspace = true
+
+[dev-dependencies]
+# Tests de propriétés de EXF-DAT-001 (ENF-TST-006).
+proptest.workspace = true
+
+[lints]
+workspace = true

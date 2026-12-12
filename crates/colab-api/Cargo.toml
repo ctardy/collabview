@@ -1,0 +1,61 @@
+[package]
+name = "collabview-colab"
+description = "Client typé de l'API REST Colab et du serveur Jupyter du runtime."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Doublures de test (ENF-TST-004) : point d'accès de substitution limité à
+# 127.0.0.1 pour le faux Colab (ENF-COL-011). Absente des builds release
+# (job CI `release-features`). Sous cette fonctionnalité, la fabrique HTTP
+# refuse tout hôte autre que 127.0.0.1, y compris l'hôte réel de Colab.
+test-fakes = []
+
+# Interne autorisée : collabview-core (02 §2).
+[dependencies]
+# Ports `ColabControl`, `TokenProvider` et types du domaine (02 §2).
+collabview-core.workspace = true
+# Implémentation des ports asynchrones (`#[async_trait]`, 02 §2).
+async-trait.workspace = true
+# Client HTTP unique, rustls + magasin de certificats du système (ENF-ARC-005).
+reqwest.workspace = true
+# Délais par requête, attentes des relances, limiteur (ENF-COL-001, 004, 005).
+# "time" : `timeout`/`sleep`/`Instant` ; "sync" : `Mutex`, `Notify` (limiteur).
+tokio = { workspace = true, features = ["time", "sync"] }
+# Corps JSON typés de l'API (copie épinglée du contrat, EXF-COL-001).
+serde.workspace = true
+# Encodage et décodage JSON des corps.
+serde_json.workspace = true
+# `connectionInfo.expireTime` (RFC 3339, `google-datetime`) : "parsing".
+time = { workspace = true, features = ["parsing"] }
+# `request_id` (UUID4) de chaque appel sortant (10 §2, ENF-OBS-001).
+uuid = { workspace = true, features = ["v4"] }
+# Journal de chaque appel sortant et de chaque relance (ENF-OBS-001, ENF-COL-003).
+tracing.workspace = true
+# Erreur de construction du client (point d'accès refusé, TLS).
+thiserror.workspace = true
+# Gigue complète des relances (ENF-COL-001).
+fastrand.workspace = true
+# `Retry-After` au format date HTTP (ENF-COL-001).
+httpdate.workspace = true
+# Contenu `format: "base64"` des envois au runtime (04 §3).
+base64.workspace = true
+
+[dev-dependencies]
+# La crate elle-même avec `test-fakes` : les tests visent le faux Colab
+# (127.0.0.1) et vérifient la garde réseau (ENF-COL-011).
+collabview-colab = { path = ".", features = ["test-fakes"] }
+# Faux Colab, horloge simulée, faux jeton, capture des journaux (04 §8).
+collabview-testkit.workspace = true
+# Exécuteur des tests asynchrones : "macros" (`#[tokio::test]`), "rt",
+# "rt-multi-thread" (test de concurrence ENF-COL-005).
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+# Test de propriétés de la fonction d'attente (ENF-COL-001, ENF-TST-006).
+proptest.workspace = true
+# Empreinte SHA-256 de la copie épinglée du contrat (04 §1).
+sha2.workspace = true
+
+[lints]
+workspace = true

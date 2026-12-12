@@ -1,0 +1,51 @@
+[package]
+name = "collabview-testkit"
+description = "Faux Colab, horloge simulée et fabriques de données (tests uniquement)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Faux OAuth et faux coffre (lot 1c, ENF-TST-004) : doublures de
+# sécurité disponibles seulement sous cette fonctionnalité, activée par les
+# dev-dependencies des crates qui les utilisent.
+test-fakes = ["dep:sha2", "dep:form_urlencoded"]
+
+# Dépendance de test uniquement (02 §2) : `cargo xtask check-arch` refuse
+# toute arête normale vers cette crate. Interne autorisée : collabview-core.
+[dependencies]
+# Ports implémentés par les doublures (`Clock`, `TokenProvider`) et types
+# du domaine (02 §2).
+collabview-core.workspace = true
+# Implémentation du port asynchrone `TokenProvider` (02 §2).
+async-trait.workspace = true
+# Serveur local du faux Colab : écoute TCP, tâches, verrous, délais simulés.
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+# Serveur HTTP/1.1 du faux Colab (04 §8).
+hyper.workspace = true
+# `TokioIo` : flux tokio vers hyper.
+hyper-util.workspace = true
+# Corps complets des réponses et lecture des requêtes.
+http-body-util.workspace = true
+# Type des corps hyper.
+bytes.workspace = true
+# Lecture du contrat épinglé et des corps JSON ; réponses du faux Colab.
+serde_json.workspace = true
+# Décodage du contenu `format: "base64"` des envois (04 §3).
+base64.workspace = true
+# `expireTime` des jetons courts du faux Colab (RFC 3339).
+time = { workspace = true, features = ["formatting"] }
+# En-tête `Date` des réponses du faux Colab, à l'heure simulée (ENF-RES-009).
+httpdate.workspace = true
+# Capture des journaux dans les tests (ENF-OBS-001, ENF-COL-003).
+tracing.workspace = true
+# Registre et couche de capture des journaux.
+tracing-subscriber.workspace = true
+# Faux OAuth : vérification PKCE S256 (base64url(SHA-256(verifier))).
+sha2 = { workspace = true, optional = true }
+# Faux OAuth : formulaires du point de jeton et de révocation.
+form_urlencoded = { workspace = true, optional = true }
+
+[lints]
+workspace = true

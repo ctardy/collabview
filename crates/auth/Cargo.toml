@@ -1,0 +1,92 @@
+[package]
+name = "collabview-auth"
+description = "OAuth PKCE, rafraîchissement, révocation et coffre du système."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Doublures de test (ENF-TST-004) : points d'accès OAuth de substitution
+# limités à 127.0.0.1 (faux OAuth de collabview-testkit). Absente des builds
+# release (job CI `release-features`). Sous cette fonctionnalité, tout hôte
+# autre que 127.0.0.1 est refusé, y compris les vrais points d'accès Google.
+test-fakes = []
+
+# Interne autorisée : collabview-core (02 §2).
+[dependencies]
+# Ports `TokenProvider`, `SecretVault`, `Clock` et types du domaine (02 §2).
+collabview-core.workspace = true
+# Implémentation du port asynchrone `TokenProvider` (02 §2).
+async-trait.workspace = true
+# Client HTTP unique, rustls + magasin de certificats du système
+# (ENF-ARC-005, ENF-SEC-002).
+reqwest.workspace = true
+# Écoute de bouclage (EXF-AUTH-003), délais, appels au coffre par
+# `spawn_blocking` (ENF-AUTH-006), verrou du rafraîchissement unique
+# (EXF-AUTH-010), canal d'état. "macros" pour `select!`.
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros"] }
+# Serveur HTTP/1.1 minimal de l'écoute de bouclage (EXF-AUTH-004).
+hyper.workspace = true
+# `TokioIo` : flux tokio vers hyper.
+hyper-util.workspace = true
+# Corps de la page statique du callback.
+http-body-util.workspace = true
+# Type des corps hyper.
+bytes.workspace = true
+# Réponses JSON du point de jeton (champs de la doc Google et de CONNAISSANCES).
+serde.workspace = true
+# Décodage JSON des réponses du point de jeton.
+serde_json.workspace = true
+# Formulaires du point de jeton et de révocation ; requête du callback.
+form_urlencoded.workspace = true
+# Générateur cryptographique du `code_verifier` et du `state` (EXF-AUTH-001, 002).
+getrandom.workspace = true
+# Challenge PKCE S256 : SHA-256 du `code_verifier` (EXF-AUTH-001).
+sha2.workspace = true
+# Encodage base64url sans remplissage du verifier, du challenge et du state.
+base64.workspace = true
+# Comparaison du `state` en temps constant (EXF-AUTH-002).
+subtle.workspace = true
+# Effacement des corps de réponse du point de jeton après lecture (ENF-AUTH-003).
+zeroize.workspace = true
+# Échéance du jeton d'accès et du jeton de rafraîchissement (`UtcDateTime`).
+time.workspace = true
+# `request_id` de chaque appel OAuth sortant (ENF-OBS-001).
+uuid = { workspace = true, features = ["v4"] }
+# Journal des appels sortants et des changements d'état (ENF-OBS-001, 003).
+tracing.workspace = true
+# Types d'erreur (02 §4).
+thiserror.workspace = true
+# Coffre du système (ADR-007) : interface commune des magasins.
+keyring-core.workspace = true
+
+# Magasin réel : Windows seul (décision du 2026-12-11, 00-index §9). Sur un
+# autre OS, aucun magasin n'est lié : `KeyringVault::open` renvoie
+# `VaultError::Unavailable` (le code reste portable et compile).
+[target.'cfg(target_os = "windows")'.dependencies]
+# Gestionnaire d'identification Windows.
+windows-native-keyring-store.workspace = true
+
+[dev-dependencies]
+# La crate elle-même avec `test-fakes` : points d'accès du faux OAuth.
+collabview-auth = { path = ".", features = ["test-fakes"] }
+# Faux OAuth, faux coffre, horloge simulée, capture des journaux.
+collabview-testkit = { workspace = true, features = ["test-fakes"] }
+# Exécuteur des tests asynchrones ; "test-util" : temps suspendu
+# (délai de 30 s du coffre, ENF-AUTH-006) ; "rt-multi-thread" : appels
+# concurrents (EXF-AUTH-010) ; "io-util" : requêtes HTTP brutes (EXF-AUTH-004).
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "io-util"] }
+# Tests de propriétés de l'analyse de l'URL de retour OAuth (ENF-TST-006).
+proptest.workspace = true
+# Faux serveur TLS au certificat auto-signé (ENF-SEC-002).
+rcgen.workspace = true
+# Faux serveur TLS (ENF-SEC-002).
+tokio-rustls.workspace = true
+# Faux serveur TLS (ENF-SEC-002).
+rustls.workspace = true
+# Fichier du coffre de test et témoin de panne (EXF-UI-004).
+tempfile.workspace = true
+
+[lints]
+workspace = true

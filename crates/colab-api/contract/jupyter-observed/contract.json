@@ -1,0 +1,71 @@
+{
+  "_about": [
+    "Contrat Jupyter OBSERVÉ à travers le proxy Colab (04 §8, ENF-COL-012).",
+    "Il n'existe pas de contrat machine officiel pour le proxy. Ce fichier est reconstitué au lot 1b à partir des constats consignés au jalon 0 : colab-dashboard/CONNAISSANCES.md (section « Serveur Jupyter du runtime ») et colab-dashboard/validation/jalon-0-resultats.md (EXF-VAL-006). Les réponses brutes anonymisées sont conservées hors du dépôt : elles ne sont pas recopiées ici.",
+    "Seules les requêtes utilisées par le client au jalon 1 figurent ici. Le noyau (POST /api/kernels, WebSocket) arrive au jalon 5.",
+    "Le faux runtime de collabview-testkit lit ce fichier : toute requête du client qui s'en écarte est une violation qui fait échouer le test."
+  ],
+  "observed_on": "2026-12-11",
+  "proxy_token_header": "X-Colab-Runtime-Proxy-Token",
+  "contents_root": "/",
+  "requests": [
+    {
+      "id": "status",
+      "method": "GET",
+      "path": "/api/status",
+      "body": "none",
+      "observed": "200 (EXF-VAL-006)"
+    },
+    {
+      "id": "contents_get",
+      "method": "GET",
+      "path_prefix": "/api/contents",
+      "body": "none",
+      "observed": "liste de la racine du système de fichiers (content, tmp…) ; standard Jupyter"
+    },
+    {
+      "id": "contents_put",
+      "method": "PUT",
+      "path_prefix": "/api/contents/",
+      "body": "json",
+      "variants": [
+        {
+          "type": "directory",
+          "required": ["type"],
+          "allowed": ["type"],
+          "observed": "201 (EXF-VAL-006)"
+        },
+        {
+          "type": "file",
+          "required": ["type", "format", "content"],
+          "allowed": ["type", "format", "content", "chunk"],
+          "format": ["base64", "text"],
+          "chunk": "entier : 1, 2, … puis -1 pour le dernier morceau",
+          "observed": "201 sans chunk ; chunk 1 sur un fichier existant : 200 et contenu écrasé ; chunk 2 puis -1 : ajout"
+        }
+      ]
+    },
+    {
+      "id": "contents_delete",
+      "method": "DELETE",
+      "path_prefix": "/api/contents/",
+      "body": "none",
+      "observed": "standard Jupyter (204)"
+    },
+    {
+      "id": "files_get",
+      "method": "GET",
+      "path_prefix": "/files/",
+      "body": "none",
+      "optional_headers": {
+        "Range": "bytes=<début>-<fin>"
+      },
+      "observed": "Range: bytes=2-5 → 206 et les octets demandés ; en-tête Content-Range non relevé"
+    }
+  ],
+  "errors": {
+    "file_not_found": "404, corps HTML de Jupyter",
+    "proxy_token_missing_or_invalid": "404, corps vide",
+    "status_after_websocket_cuts": "500 observé sur /api/status alors que le noyau répondait (diag-exec3)"
+  }
+}

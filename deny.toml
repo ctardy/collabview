@@ -1,0 +1,106 @@
+# cargo-deny (ENF-SUP-001) : licences, interdictions, sources, avis.
+# Exécuté en CI par le job `deny` (.github/workflows/ci.yml).
+
+[graph]
+# Toutes les plateformes visées (Windows, Linux, macOS) : ne pas filtrer.
+all-features = false
+
+[advisories]
+# Base RustSec. Toute vulnérabilité connue fait échouer ; une crate non
+# maintenue ou retirée (yanked) est signalée.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Liste blanche : licences permissives, compatibles avec la licence du projet
+# (MIT OR Apache-2.0, Q5 décidée le 2026-12-12).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# Liste provisoire plus large que l'usage actuel : une licence admise mais
+# non rencontrée n'est pas signalée.
+unused-allowed-license = "allow"
+
+# Exception limitée à une crate (et non ajout à la liste blanche) :
+# webpki-root-certs (CDLA-Permissive-2.0, licence de données permissive) est
+# le jeu de certificats racines de Mozilla, tiré par rustls-platform-verifier,
+# que reqwest utilise pour vérifier TLS avec le magasin de certificats du
+# système (ENF-ARC-005). Compatible avec la licence du projet (Q5).
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
+# Exception limitée à une crate : option-ext (MPL-2.0, copyleft au niveau du
+# fichier, sans effet sur le code qui l'utilise sans le modifier) est tirée
+# par `directories` (dirs-sys), que la spécification impose pour les
+# dossiers de l'OS (02 §5). MPL-2.0 figure « à confirmer » dans la liste
+# provisoire de ENF-OSS-010. Exception gardée (décision du 2026-12-11) :
+# compatible avec la licence du projet (Q5).
+[[licenses.exceptions]]
+crate = "option-ext"
+allow = ["MPL-2.0"]
+
+# Exceptions limitées à des crates : cssparser, cssparser-macros,
+# dtoa-short et selectors (MPL-2.0, projet Servo) sont tirées par dom_query,
+# que tauri-utils (fonctionnalité `build-2`) utilise pour réécrire le HTML
+# embarqué à la compilation. Sous Windows (seule cible, 00-index §9), elles
+# ne sont atteintes que par tauri-build (script de build) et tauri-codegen
+# (macro) : absentes du graphe du binaire livré (`cargo tree --locked
+# -p collabview-app -e no-build,no-proc-macro,no-dev
+# --target x86_64-pc-windows-msvc -i cssparser` : « nothing to print »,
+# constaté le 2026-12-11). Sous Linux, wry les tire aussi à l'exécution
+# (dom_query) : exception à revoir si cette cible revient. Comme
+# option-ext : MPL-2.0, par fichier, compatible avec la licence du projet (Q5).
+[[licenses.exceptions]]
+crate = "cssparser"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "cssparser-macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "dtoa-short"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "selectors"
+allow = ["MPL-2.0"]
+
+[licenses.private]
+# Les crates du dépôt (MIT OR Apache-2.0) ne sont pas publiées sur crates.io
+# (`publish = false`) : elles sont exclues du contrôle.
+ignore = true
+
+[bans]
+# Crates dupliquées en versions majeures différentes : signalées (ENF-SUP-001).
+multiple-versions = "warn"
+wildcards = "deny"
+# Les dépendances internes par chemin (`path = "crates/…"`) n'ont pas de
+# version : admises car aucune crate n'est publiée (`publish = false`).
+allow-wildcard-paths = true
+deny = [
+    # Pile TLS unique : rustls (ENF-ARC-005, ENF-SEC-002).
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+    # Client HTTP unique : reqwest (ENF-ARC-005).
+    { name = "ureq" },
+]
+
+[sources]
+# crates.io uniquement (ENF-SUP-001).
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

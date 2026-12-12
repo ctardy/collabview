@@ -1,0 +1,106 @@
+[package]
+name = "collabview-app"
+description = "Application de bureau collabview (Tauri 2) : commandes IPC, événements, fenêtre, câblage."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "collabview-app"
+path = "src/main.rs"
+
+[features]
+# Artefact « release instrumenté » seulement (ENF-TST-010) : bandeau
+# permanent « build de test », identifiant d'instance distinct. Jamais
+# publié ; absente de `cargo build --release` (job CI `release-features`).
+# Lot 2b-1 : faux Colab, faux OAuth et coffre de test injectés par les
+# options `--test-colab-url`, `--test-oauth-url`, `--test-vault` (127.0.0.1
+# seulement, ENF-COL-011).
+test-fakes = ["collabview-auth/test-fakes", "collabview-colab/test-fakes"]
+
+# Racine de composition (02 §2 : dépendances internes « toutes »). Lot 2a :
+# seules celles qu'utilise le socle de l'interface sont déclarées.
+[dependencies]
+# Classement des erreurs (`ErrorKind`, champ `kind` d'`AppError`, 02 §4).
+collabview-core.workspace = true
+# Configuration, journaux, dossiers privés, verrou d'instance (ENF-CNC-006).
+collabview-engine.workspace = true
+# Fenêtre, webview, commandes IPC et événements (ADR-002).
+tauri.workspace = true
+# Navigateur du système et explorateur, depuis Rust seulement (EXF-IPC-005).
+tauri-plugin-opener.workspace = true
+# Sélecteur natif de dossier, depuis Rust seulement (EXF-IPC-005).
+tauri-plugin-dialog.workspace = true
+# Instance unique (ENF-CNC-006, ENF-SEC-009).
+tauri-plugin-single-instance.workspace = true
+# URL des autorisations du compte Google (`PERMISSIONS_URL`, EXF-IPC-005) ;
+# connexion depuis l'interface au lot suivant.
+collabview-auth.workspace = true
+# Client de l'API Colab : catalogue, runtimes en lecture seule, `doctor`
+# (lot 2b-2a).
+collabview-colab.workspace = true
+# Entrées et sorties IPC typées (EXF-IPC-001).
+serde.workspace = true
+# Corps JSON des requêtes IPC, validés avant usage (EXF-IPC-001).
+serde_json.workspace = true
+# Journaux structurés aux frontières IPC (10 §2).
+tracing.workspace = true
+# `request_id` de chaque appel IPC (10 §2, `correlationId` d'`AppError`) :
+# "v4" pour le tirage.
+uuid = { workspace = true, features = ["v4"] }
+# Attente du sélecteur natif sans bloquer l'exécuteur (02 §3) : "sync"
+# pour `oneshot` et `OnceCell` (ouverture paresseuse des services, une
+# seule fois) ; "rt" pour la tâche de fond de la connexion OAuth
+# (`tokio::spawn` sur l'exécuteur de Tauri) ; "time" pour les délais de
+# `doctor`.
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
+# Annulation de la connexion en cours limitée à l'attente du callback
+# (`CancellationToken`, aucune fonctionnalité : module `sync`).
+tokio-util.workspace = true
+# Heures des données affichées (âge hors ligne, ENF-RES-001) et « jour
+# local » de la consommation (`usage_summary`) : "local-offset" pour le
+# décalage horaire du système.
+time = { workspace = true, features = ["local-offset", "formatting"] }
+# Dossiers de configuration et de données de l'OS (02 §5), comme la CLI.
+directories.workspace = true
+# Base SQLite du pilotage (jalon 3, 03 §4) : la racine de composition est la
+# seule crate qui peut réunir engine et store (ENF-ARC-003).
+collabview-store.workspace = true
+# Adaptateurs des ports asynchrones (`UserConfirm`, `ColabControl`) écrits
+# dans l'application (confirmation native, client Colab courant).
+async-trait.workspace = true
+# Langue des boîtes natives de confirmation (ENF-SEC-008, ENF-I18N-001).
+sys-locale.workspace = true
+
+[build-dependencies]
+# Configuration, capabilities et liste des commandes de l'application.
+tauri-build.workspace = true
+
+[dev-dependencies]
+# Types TypeScript générés depuis Rust (EXF-IPC-003).
+ts-rs.workspace = true
+# Capture des journaux (ENF-SEC-009, ENF-ERR-003) ; faux Colab, faux
+# OAuth, faux coffre et horloge simulée des tests des services
+# (`test-fakes` de testkit : doublures de sécurité, tests seulement).
+collabview-testkit = { workspace = true, features = ["test-fakes"] }
+# Dossiers temporaires (ENF-TST-004, confinement d'EXF-IPC-005).
+tempfile.workspace = true
+# Verrou exclusif tenu par « un autre processus » sur la base de test
+# (écriture en échec → aucune action distante).
+rusqlite.workspace = true
+# Journal JSON réel en mémoire (ENF-ERR-003 : `WARN` lisible, non masqué).
+tracing-subscriber.workspace = true
+# e2e (ENF-UIS-001, ENF-UIS-004, ENF-ACC-005) : client WebDriver W3C
+# minimal écrit dans `tests/e2e.rs`, en HTTP vers tauri-driver (127.0.0.1).
+reqwest.workspace = true
+# Exécuteur des tests e2e (reqwest est asynchrone) : "rt", "time" ;
+# tests des services : "macros" (`#[tokio::test]`), "rt-multi-thread"
+# (tâche de connexion en parallèle du test).
+tokio = { workspace = true, features = ["rt", "time", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "collabview-updater"
+description = "Vérification et application des mises à jour de collabview."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# 02 §2 : aucune dépendance interne autorisée.
+[dependencies]
+
+[lints]
+workspace = true

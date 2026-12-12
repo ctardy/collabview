@@ -1,0 +1,89 @@
+# Copie de `clippy.toml` de la racine (clippy ne lit qu'un seul fichier :
+# celui du paquet remplace celui de la racine), plus ENF-CNC-005.
+
+# ENF-ERR-001 : exceptions listées et justifiées.
+# Dans les tests, `unwrap`/`expect` sont la façon idiomatique de faire
+# échouer un test sur une erreur inattendue : ils ne masquent rien.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# ENF-CNC-005 (jalon 4, décision du 2026-12-12) : aucun appel SQLite,
+# coffre, ni I/O fichier bloquante sur un thread de l'exécuteur tokio.
+# Coffre : les méthodes de `keyring_core::Entry`, l'ouverture du coffre
+# réel et les méthodes du port `SecretVault` (appelées seulement par
+# `VaultService`, dans `spawn_blocking` avec délai). Liste complétée le
+# 2026-12-12 (revue du lot B).
+# Racine de composition : chaque usage légitime (dans `spawn_blocking`,
+# avant le démarrage de l'exécuteur, ou dans une commande synchrone hors de
+# l'exécuteur) porte un `#[expect(clippy::disallowed_methods, reason)]`.
+# Les fichiers de test les autorisent explicitement (`#![allow]`).
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "bloque un fil de l'exécuteur : tokio::time::sleep (ENF-CNC-005)" },
+    { path = "std::fs::read", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::read_to_string", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::read_dir", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::write", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::create_dir", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::create_dir_all", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::remove_file", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::remove_dir", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::remove_dir_all", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::rename", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::copy", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::metadata", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::canonicalize", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::File::open", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::File::create", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::OpenOptions::open", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::exists", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::is_file", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::is_dir", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::metadata", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::canonicalize", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::read_dir", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "rusqlite::Connection::open", reason = "SQLite : fils dédiés de collabview-store (ENF-CNC-005)" },
+    { path = "collabview_engine::config::load", reason = "lecture de fichier : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_engine::config::save_edits", reason = "écriture de fichier : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_engine::fs::create_private_dir_all", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_engine::instance::acquire", reason = "I/O bloquante : avant l'exécuteur (ENF-CNC-005)" },
+    { path = "collabview_store::Storage::open", reason = "SQLite : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_store::Storage::open_read_only", reason = "SQLite : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_store::Storage::close", reason = "SQLite : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_store::file_sizes_in", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_store::store_files", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_store::list_backups", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_store::set_aside_corrupt", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_store::restore_backup", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_engine::wipe::plan", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_engine::wipe::execute", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_engine::inputs::fingerprint", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_engine::inputs::verify", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_engine::installation::load_or_create", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::symlink_metadata", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::read_link", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::set_permissions", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::fs::exists", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::try_exists", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::symlink_metadata", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "std::path::Path::read_link", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "rusqlite::Connection::open_with_flags", reason = "SQLite : fils dédiés de collabview-store (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::new", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::new_in_store", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::new_in_named_store", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::set_password", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::set_secret", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::get_password", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::get_secret", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::get_attributes", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::update_attributes", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::delete_credential", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::get_credential", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "keyring_core::Entry::search", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "collabview_auth::KeyringVault::open", reason = "ouverture du coffre : spawn_blocking ou avant l'exécuteur (ENF-CNC-005)" },
+    { path = "collabview_core::ports::SecretVault::get", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "collabview_core::ports::SecretVault::put", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "collabview_core::ports::SecretVault::delete", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "collabview_core::ports::SecretVault::delete_if_equals", reason = "coffre : VaultService (spawn_blocking, délai) (ENF-CNC-005)" },
+    { path = "collabview_store::restore_backup_over_corrupt", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
+    { path = "collabview_store::verify_backup", reason = "SQLite : spawn_blocking (ENF-CNC-005)" },
+]

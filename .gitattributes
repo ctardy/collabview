@@ -1,0 +1,29 @@
+# Fins de ligne uniformes (LF) dans le dépôt et dans les copies de travail,
+# sur tous les systèmes, quel que soit `core.autocrlf`.
+# Raisons : empreintes SHA-256 stables de la copie épinglée du contrat
+# (crates/colab-api/contract/SHA256SUMS), `cargo fmt --check` identique sur
+# les trois OS de la CI, diffs propres.
+* text=auto eol=lf
+
+# Scripts Windows : CRLF exigé par cmd.exe.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binaires : jamais convertis ni comparés en texte.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.stl binary
+*.3mf binary
+*.obj binary
+*.glb binary
+*.pyc binary
+*.woff binary
+*.woff2 binary

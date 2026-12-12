@@ -1,0 +1,244 @@
+# Espace de travail collabview (spécification : colab-dashboard/specs/02-architecture.md §2).
+#
+# Règle ENF-ARC-004 : chaque dépendance est précédée d'un commentaire qui
+# justifie sa présence ; les fonctionnalités par défaut sont désactivées sauf
+# justification écrite. `cargo xtask check-arch` vérifie la présence des
+# commentaires. Les dépendances externes sont déclarées ici une seule fois
+# et héritées par les crates (`dep.workspace = true`).
+#
+# `crates/app` (Tauri, `collabview-app`) arrive au jalon 2 (lot 2a).
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/engine",
+    "crates/colab-api",
+    "crates/auth",
+    "crates/store",
+    "crates/updater",
+    "crates/cli",
+    "crates/app",
+    "crates/testkit",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Licence décidée le 2026-12-12 (Q5) : double licence MIT OR Apache-2.0
+# (`LICENSE-MIT`, `LICENSE-APACHE`), héritée par chaque crate
+# (`license.workspace = true`). Aucune crate n'est publiée sur crates.io :
+# `publish = false` dans chaque crate.
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# --- Crates internes (chemins locaux) ---
+# Domaine et ports.
+collabview-core = { path = "crates/core" }
+# Faux Colab, horloge simulée, capture des journaux (dev-dependency seulement, 02 §2).
+collabview-testkit = { path = "crates/testkit" }
+# Services d'application : configuration, journaux, horloge, verrou d'instance.
+collabview-engine = { path = "crates/engine" }
+# Client Colab (adaptateur `ColabControl`).
+collabview-colab = { path = "crates/colab-api" }
+# OAuth et coffre (adaptateurs `TokenProvider` et `SecretVault`).
+collabview-auth = { path = "crates/auth" }
+# Persistance SQLite (adaptateurs des dépôts, 03 §4).
+collabview-store = { path = "crates/store" }
+
+# --- Domaine (`collabview-core`) : seules dépendances admises (02 §2) ---
+# Ports asynchrones en `Arc<dyn Port>` avec futurs `Send` (02 §2, objection
+# A-16). Pas de fonctionnalité par défaut à désactiver (la crate n'en a pas).
+async-trait = { version = "0.1.92", default-features = false }
+# Un type d'erreur par crate (02 §4). "std" : implémentation de
+# `std::error::Error`, nécessaire pour `#[source]`.
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+# Heure murale UTC du port `Clock` (`time::UtcDateTime`, 02 §2). "std" pour
+# `UtcDateTime::now` ; collabview-engine ajoute "formatting" et "macros"
+# (horodatage des journaux).
+time = { version = "0.3.55", default-features = false, features = ["std"] }
+# `requestId` UUID4 de la création de runtime (04 §2) et `session_id` des
+# journaux (10 §2). "std" ; "v4" seulement là où un UUID est tiré (engine).
+uuid = { version = "1.29.3", default-features = false, features = ["std"] }
+# Effacement des secrets en mémoire à la libération (`SecretString`,
+# ENF-AUTH-003) ; admise dans collabview-core par décision du 2026-12-11.
+# "alloc" pour `String`.
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+# --- Configuration (`collabview-engine`, 02 §5) ---
+# Désérialisation typée de la configuration. "derive" pour les structures,
+# "std" requis par serde_json et toml.
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+# Lecture du fichier TOML de configuration. "display" pour citer la valeur
+# refusée, en syntaxe TOML, dans le message `CONFIG_INVALID` (EXF-CFG-001) ;
+# l'application n'écrit jamais de TOML généré (le fichier par défaut est un
+# texte documenté).
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde", "display"] }
+# Écriture du fichier de configuration par l'écran Paramètres (EXF-CFG-005,
+# décision du 2026-12-11) : édition du document qui conserve commentaires et
+# mise en forme. Défauts désactivés ; "parse" (lecture du fichier existant)
+# et "display" (texte réécrit) sont les deux seules nécessaires ; pas de
+# "serde" (la validation passe par `toml`, comme au chargement).
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
+
+# --- Journaux structurés (10 §2) ---
+# Événements et spans structurés. Pas de "attributes" (#[instrument] non
+# utilisé au lot 1a) ni de "log" (aucune crate `log` à relayer).
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+# Registre de spans + filtre de niveau rechargeable (ENF-OBS-003). "fmt"
+# seulement pour le trait `MakeWriter` (destination des lignes). Pas de
+# "json"/"env-filter"/"ansi" : le format JSON
+# et le masquage des secrets sont faits par notre propre couche (ENF-OBS-004).
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry", "fmt"] }
+# Sérialisation des lignes de journal JSON. "std" seulement.
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+
+# --- Client Colab (`collabview-colab`, 04) ---
+# Client HTTP unique pour Colab, OAuth et mise à jour (ENF-ARC-005).
+# "rustls" seul : pile TLS rustls (fournisseur aws-lc-rs) et vérification
+# des certificats par le magasin du système (rustls-platform-verifier),
+# activée d'office par reqwest 0.13 avec cette fonctionnalité. Pas de
+# "default-tls"/"native-tls" (OpenSSL interdit), ni "http2", "charset",
+# "system-proxy", "json" (le JSON est fait par serde_json).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+# Délais (`tokio::time`) et limiteur de requêtes (`Mutex` + `Notify`, ENF-COL-005).
+# Fonctionnalités choisies crate par crate.
+tokio = { version = "1.54.1", default-features = false }
+# Jeton d'annulation racine du superviseur de collabview-engine, un jeton
+# enfant par tâche (02 §3, ENF-CNC-001). Aucune fonctionnalité :
+# `CancellationToken` (module `sync`) n'en demande pas ; pas de "rt", "time",
+# "codec", "io" (inutiles).
+tokio-util = { version = "0.7.20", default-features = false }
+# Gigue complète de l'attente exponentielle (ENF-COL-001). "std" pour le
+# générateur global ; pas de "alloc" seul (sans intérêt ici).
+fastrand = { version = "2.5.0", default-features = false, features = ["std"] }
+# En-tête `Retry-After` au format date HTTP (ENF-COL-001, RFC 9110 §10.2.3).
+# Aucune fonctionnalité.
+httpdate = { version = "1.0.3", default-features = false }
+# Espace libre du dossier de données pour `doctor` (10 §3, < 1 Gio →
+# avertissement), sans code `unsafe` dans le dépôt. Pas de "sync" (verrous
+# de fichiers, inutiles ici) : `available_space` n'en dépend pas.
+fs4 = { version = "1.1.1", default-features = false }
+# Contenu des fichiers envoyés au runtime (`format: "base64"`, 04 §3).
+# "alloc" pour encoder vers une `String` ; pas de "std" (inutile).
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+
+# --- Faux Colab (`collabview-testkit`, 04 §8 ; tests seulement) ---
+# Serveur HTTP/1.1 local du faux Colab. "server" et "http1" seulement.
+hyper = { version = "1.13.1", default-features = false, features = ["server", "http1"] }
+# Adaptateur entre les flux tokio et hyper (`TokioIo`). "tokio" seulement.
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+# Corps de réponse complets (`Full`) et lecture des corps de requête.
+# Aucune fonctionnalité par défaut.
+http-body-util = { version = "0.1.5", default-features = false }
+# Tampon d'octets des corps hyper. "std" pour `Bytes`/`Buf` complets.
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+# Empreinte SHA-256 de la copie épinglée du contrat (04 §1). Défauts
+# désactivés ; aucune fonctionnalité nécessaire pour `Sha256::digest`.
+sha2 = { version = "0.11.3", default-features = false }
+
+# --- OAuth et coffre (`collabview-auth`, 05, ADR-007 ; lot 1c) ---
+# Générateur cryptographique du système pour le `code_verifier` PKCE et le
+# `state` (EXF-AUTH-001, 002). "std" pour `std::error::Error`.
+getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
+# Comparaison du `state` en temps constant (EXF-AUTH-002). Pas de "std" ni
+# "i128" (inutiles pour comparer des octets).
+subtle = { version = "2.6.1", default-features = false }
+# Corps `application/x-www-form-urlencoded` du point de jeton et de
+# révocation, et requête du callback. "std" (encodage dans une `String`).
+form_urlencoded = { version = "1.2.3", default-features = false, features = ["std"] }
+# Interface commune des magasins de secrets (choix Q21 du jalon 1 : la crate
+# `keyring` 4.2.0 sans "v1" n'expose aucune API ; on utilise directement
+# `keyring-core` et le magasin natif, comme le prévoit ADR-007). Aucune
+# fonctionnalité ("sample" = magasin de démonstration, exclu).
+keyring-core = { version = "1.1.0", default-features = false }
+# Magasin Windows (Gestionnaire d'identification), seul magasin lié : cible
+# Windows seule (décision du 2026-12-11, 00-index §9). Pas de "search"
+# (regex, recherche d'entrées inutilisée).
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+# Écoute de bouclage du callback OAuth (EXF-AUTH-003, 004) : reprend le
+# serveur hyper déjà utilisé par le faux Colab (déclaré plus bas).
+
+# --- Base locale (`collabview-store`, 03 §4, ADR-006 ; jalon 4) ---
+# Accès SQLite. "bundled" (ADR-006) : SQLite compilé depuis les sources
+# embarquées (licence : domaine public), même version partout, aucune
+# dépendance système. Défauts désactivés : "cache" (cache de requêtes
+# préparées, hashlink) inutile, `prepare` suffit ; "ffi-sqlite-wasm-rs"
+# vise WebAssembly, hors cible.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+
+# --- CLI (`collabview-cli`) ---
+# Dossiers de configuration et de données de l'OS (02 §5). Aucune
+# fonctionnalité par défaut.
+directories = { version = "6.0.0", default-features = false }
+
+# --- Application de bureau (`collabview-app`, ADR-002, jalon 2) ---
+# Tauri 2 (webview du système). Défauts désactivés ; "wry" : moteur de
+# fenêtre et de webview (WebView2 sous Windows), sans lequel aucune fenêtre
+# n'existe ; "common-controls-v6" : manifeste des contrôles communs v6,
+# exigé par les boîtes natives du plugin `dialog` (`TaskDialogIndirect`,
+# confirmations natives d'ENF-SEC-008). Exclus : "compression" (brotli,
+# inutile pour une interface de quelques Kio), "dynamic-acl" (ajout de
+# capabilities à l'exécution, contraire à ENF-UIS-002), "x11" et "dbus"
+# (Linux, hors cible, 00-index §9).
+tauri = { version = "2.13.0", default-features = false, features = ["wry", "common-controls-v6"] }
+# Script de build de Tauri : configuration, capabilities compilées, liste
+# des commandes de l'application (permissions `allow-*`), ressources
+# Windows. "config-json" (défaut) : `tauri.conf.json`.
+tauri-build = { version = "2.8.0", default-features = false, features = ["config-json"] }
+# Ouverture d'une URL dans le navigateur du système et d'un dossier dans
+# l'explorateur, appelée depuis Rust seulement (EXF-IPC-005, EXF-AUTH-005) ;
+# aucune permission de ce plugin n'est donnée à la webview (ENF-UIS-002).
+tauri-plugin-opener = { version = "2.7.3", default-features = false }
+# Sélecteur natif de dossier (`pick_directory`, EXF-IPC-005), appelé depuis
+# Rust seulement (ENF-UIS-002). Pas de "gtk3" (Linux, hors cible).
+tauri-plugin-dialog = { version = "2.9.0", default-features = false }
+# Langue du système pour les boîtes natives de confirmation (ENF-SEC-008,
+# ENF-I18N-001), avec la règle de l'interface (`fr`, sinon `en`) : la
+# webview lit `navigator.languages`, Rust n'a pas d'équivalent sans `unsafe`.
+# Aucune fonctionnalité par défaut.
+sys-locale = { version = "0.3.2", default-features = false }
+# Instance unique (ENF-CNC-006, ENF-SEC-009) : la seconde instance demande
+# le premier plan à la première puis se termine. Aucune fonctionnalité
+# ("deep-link", "semver" inutiles).
+tauri-plugin-single-instance = { version = "2.5.5", default-features = false }
+# Types TypeScript générés depuis Rust (08 §4, EXF-IPC-003), en
+# dev-dependency seulement : la génération est un test. "serde-compat"
+# (défaut) : respect de `#[serde(rename…)]` dans les types générés.
+ts-rs = { version = "12.0.1", default-features = false, features = ["serde-compat"] }
+
+# --- Tests ---
+# Certificat auto-signé du faux serveur TLS (ENF-SEC-002). "crypto" +
+# "aws_lc_rs" (même fournisseur que rustls, pas de ring) ; pas de "pem".
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+# Faux serveur TLS (ENF-SEC-002) : acceptation TLS sur un flux tokio.
+# "aws_lc_rs" seul (pas de "logging"/"tls12").
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+# Configuration du faux serveur TLS (ENF-SEC-002). "std" + "aws_lc_rs".
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
+# Tests de propriétés (12 §1, ENF-TST-006). Défauts désactivés : "std" et
+# "bit-set" suffisent ; pas de "fork"/"timeout" (processus enfants).
+proptest = { version = "1.12.0", default-features = false, features = ["std", "bit-set"] }
+# Dossiers temporaires des tests : jamais les vrais dossiers de
+# l'utilisateur (ENF-TST-004). Défauts conservés : la seule fonctionnalité
+# par défaut ("getrandom") sert aux noms aléatoires.
+tempfile = { version = "3.27.0" }
+
+[workspace.lints.rust]
+# ENF-QUA-005 : aucun code `unsafe` (sans exception à ce jour, aucune ADR).
+unsafe_code = "forbid"
+# ENF-ERR-001 : un `Result` ignoré est une erreur de compilation.
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# ENF-ERR-001 : aucune erreur avalée. Exceptions : les tests seulement
+# (`clippy.toml` : allow-unwrap-in-tests, allow-expect-in-tests).
+unwrap_used = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+# `.ok();` en instruction (résultat jeté sans traitement).
+unused_result_ok = "deny"
+# ENF-CNC (02 §3) : jamais de verrou tenu à travers un `.await`.
+await_holding_lock = "deny"

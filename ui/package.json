@@ -1,0 +1,24 @@
+{
+  "name": "collabview-ui",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "description": "Interface de collabview (webview Tauri) : TypeScript sans framework, construite par Vite (ADR-002).",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "node scripts/lint-ui.mjs",
+    "licenses": "node scripts/check-licenses.mjs",
+    "test": "vitest run",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0"
+  },
+  "devDependencies": {
+    "happy-dom": "21.0.4",
+    "typescript": "6.0.3",
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
+  }
+}
