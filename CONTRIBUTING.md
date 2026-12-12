@@ -40,7 +40,7 @@ Every requirement has a stable identifier: `EXF-<DOMAIN>-NNN` (functional) or `E
 
 ## Local verification
 
-GitHub Actions is disabled on this repository: **the verification runs locally**, and the pull request template asks you to confirm it. The reference list of checks is the workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml); the commands are explained in the [README](README.md#local-verification).
+**Run the verification locally** before opening a pull request (the template asks you to confirm it); GitHub Actions runs it again on the pull request. The reference list of checks is the workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml); the commands are explained in the [README](README.md#local-verification).
 
 Build the interface first: the application embeds `ui/dist` at compile time.
 

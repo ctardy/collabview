@@ -70,7 +70,7 @@ Until a client verified by Google is provided by the project (required before an
 
 ## Local verification
 
-GitHub Actions is disabled on this repository: the full verification runs locally. The workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is kept as the reference of what is checked.
+The same verification runs on GitHub Actions (Windows runner) for every push to `main` and every pull request; see [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Run it locally before pushing.
 
 Interface (in `ui/`):
 

@@ -70,7 +70,7 @@ Tant qu'un client vérifié par Google n'est pas fourni par le projet (exigé av
 
 ## Vérification locale
 
-GitHub Actions est désactivé sur ce dépôt : la vérification complète se fait en local. Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) reste la référence de ce qui est vérifié.
+La même vérification tourne sur GitHub Actions (runner Windows) à chaque envoi sur `main` et pour chaque pull request ; voir [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Lancez-la en local avant d'envoyer.
 
 Interface (dans `ui/`) :
 

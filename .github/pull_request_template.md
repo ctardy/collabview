@@ -14,7 +14,7 @@
 
 - [ ] New or changed tests are named after their requirement (`exf_xxx_nnn_*`, `enf_xxx_nnn_*`).
 - [ ] I saw each new test fail for the expected reason before writing the code.
-- [ ] The full [local verification](https://github.com/ctardy/collabview/blob/main/CONTRIBUTING.md#local-verification) passes (GitHub Actions is disabled on this repository).
+- [ ] The full [local verification](https://github.com/ctardy/collabview/blob/main/CONTRIBUTING.md#local-verification) passes.
 
 <!-- Optional: paste the end of the output of the commands you ran. -->
 

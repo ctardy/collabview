@@ -1,8 +1,6 @@
-# GitHub Actions est désactivé sur ce dépôt (décision du 2026-12-12) : ce
-# workflow ne s'exécute pas. La vérification se fait en local, avec les
-# commandes listées dans CONTRIBUTING.md (« Local verification »). Le fichier
-# est conservé tel quel : il documente la vérification attendue et reste
-# contrôlé par `cargo xtask check-workflows`.
+# Dépôt public : les minutes GitHub Actions y sont gratuites (décision du
+# 2026-12-12, comme LockNote). Aucun runner payant ; la même vérification
+# se lance aussi en local (CONTRIBUTING.md, « Local verification »).
 name: CI
 
 # Chaque job est relié aux exigences qu'il vérifie par un commentaire
@@ -12,10 +10,12 @@ name: CI
 # de commit (version en commentaire), jeton en lecture seule, jamais
 # `pull_request_target`, `persist-credentials: false`.
 on:
-  # Pas de `pull_request` : le travail se fait sur main, sans PR ; ce
-  # déclencheur relançait le même commit (économie des minutes, 2026-12-12).
-  # À rétablir si GitHub Actions est réactivé (contributions externes, 15).
+  # `pull_request` : contributions externes (15), code d'un fork exécuté
+  # avec le jeton en lecture seule et sans secret.
   push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
   schedule:
     # Quotidien : avis de sécurité (ENF-SUP-002), tests en ordre aléatoire.
     - cron: "17 3 * * *"
