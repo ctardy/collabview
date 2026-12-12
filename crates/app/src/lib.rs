@@ -42,9 +42,11 @@ pub mod instance;
 pub mod ipc;
 pub mod navigation;
 pub mod notices;
+pub mod output_hub;
 pub mod pilot_host;
 pub mod pilot_views;
 pub mod project_views;
+pub mod run_views;
 pub mod services;
 pub mod startup;
 pub mod views;
@@ -351,10 +353,23 @@ pub fn run() -> ExitCode {
             commands::data_recover,
             commands::data_export,
             commands::data_delete_all,
+            commands::run_list,
+            commands::run_get,
+            commands::run_start,
+            commands::run_output_page,
+            commands::run_output_search,
+            commands::run_output_subscribe,
+            commands::run_output_unsubscribe,
+            commands::guard_event_list,
         ])
         // Fermeture (ENF-CNC-002) : la fenêtre reste ouverte pendant le
         // choix et l'arrêt des runtimes ; l'application se termine ensuite.
         .on_window_event(move |window, event| {
+            // Fenêtre détruite : ses canaux de sortie sont libérés
+            // (EXF-IPC-006).
+            if let tauri::WindowEvent::Destroyed = event {
+                close_services.release_window_outputs(window.label());
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let services = Arc::clone(&close_services);

@@ -25,7 +25,9 @@
 mod convert;
 mod db;
 mod export;
+mod history;
 mod migrate;
+mod output;
 mod recovery;
 mod repos;
 mod worker;
@@ -38,7 +40,12 @@ pub use export::{
     EXPORT_FORMAT, EXPORT_FORMAT_VERSION, EXPORT_JSON, EXPORT_PROMPTS_DIR, EXPORTED_TABLES,
     ExportReport, INTERNAL_TABLES,
 };
+pub use history::{RunFilter, StoredGuardEvent};
 pub use migrate::{MAIN_SCHEMA_VERSION, OUTPUTS_SCHEMA_VERSION};
+pub use output::{
+    AppendOutcome, OUTPUT_CHUNK_MAX, OUTPUT_HEAD_BYTES, OUTPUT_PAGE_MAX, OutputCap, OutputGap,
+    OutputSlice, OutputState, SEARCH_PAGE_MAX, SearchHit, SearchPage,
+};
 pub use recovery::{
     BackupInfo, BackupKind, StoreFile, list_backups, restore_backup, restore_backup_over_corrupt,
     set_aside_corrupt, store_files, verify_backup,

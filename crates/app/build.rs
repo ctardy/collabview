@@ -51,6 +51,14 @@ fn main() {
         "data_recover",
         "data_export",
         "data_delete_all",
+        "run_list",
+        "run_get",
+        "run_start",
+        "run_output_page",
+        "run_output_search",
+        "run_output_subscribe",
+        "run_output_unsubscribe",
+        "guard_event_list",
     ]);
     // Échec explicite : pas de binaire sans capabilities valides.
     if let Err(e) = tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest)) {

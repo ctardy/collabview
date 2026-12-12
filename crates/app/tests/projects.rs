@@ -577,10 +577,7 @@ async fn partial_prj_003_output_dir_only_from_the_native_picker_absolute_and_exi
         )
         .await
         .unwrap();
-    assert_eq!(
-        pr.prompt.launch_blockers,
-        [ErrorCode::OutputDirMissing, ErrorCode::RunsNotAvailable]
-    );
+    assert_eq!(pr.prompt.launch_blockers, [ErrorCode::OutputDirMissing]);
     // `project_save` n'accepte aucun chemin : champ `output_dir` refusé à
     // la lecture de l'entrée IPC (décision du 2026-12-12).
     let with_dir = json!({
@@ -648,8 +645,8 @@ async fn partial_prj_003_output_dir_only_from_the_native_picker_absolute_and_exi
         )
         .await
         .unwrap();
-    // Au jalon 4, seule demeure la raison « runs au jalon 5 ».
-    assert_eq!(pr.prompt.launch_blockers, [ErrorCode::RunsNotAvailable]);
+    // Jalon 5 : plus aucune raison, « Lancer » est actif.
+    assert!(pr.prompt.launch_blockers.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -670,10 +667,7 @@ async fn exf_prm_004_text_prompt_without_executor_shows_no_executor() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        text.prompt.launch_blockers,
-        [ErrorCode::NoExecutor, ErrorCode::RunsNotAvailable]
-    );
+    assert_eq!(text.prompt.launch_blockers, [ErrorCode::NoExecutor]);
     // Un prompt `text` ne peut pas être l'exécuteur ; un prompt `code` oui.
     input.project_id = Some(p.id.clone());
     input.executor_prompt_id = Some(text.prompt.id.clone());
@@ -704,7 +698,7 @@ async fn exf_prm_004_text_prompt_without_executor_shows_no_executor() {
         .await
         .unwrap();
     let text_now = list.items.iter().find(|i| i.id == text.prompt.id).unwrap();
-    assert_eq!(text_now.launch_blockers, [ErrorCode::RunsNotAvailable]);
+    assert!(text_now.launch_blockers.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
