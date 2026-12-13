@@ -2173,3 +2173,203 @@ async fn partial_res_005_collection_replayed_after_a_crash_recovers_by_itself() 
     assert_eq!(tree(&run_local), ["x.bin"]);
     shut(app).await;
 }
+
+// ------------------------------------------------------------ réfuteur (lot C, 2e revue)
+
+/// Session qui suspend la **première** lecture de `name` au-delà de l'octet
+/// `from` : signale `reached`, puis attend `release`. Les autres lectures
+/// passent.
+struct Gated {
+    inner: Arc<dyn RuntimeSession>,
+    name: String,
+    from: u64,
+    armed: AtomicBool,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl RuntimeSession for Gated {
+    async fn list_dir(&self, path: &RemotePath) -> Result<Vec<RemoteEntry>, GatewayError> {
+        self.inner.list_dir(path).await
+    }
+    async fn read_range(
+        &self,
+        path: &RemotePath,
+        from: u64,
+        max: u64,
+    ) -> Result<Bytes, GatewayError> {
+        self.inner.read_range(path, from, max).await
+    }
+    async fn status(&self) -> Result<(), GatewayError> {
+        self.inner.status().await
+    }
+    async fn make_dir(&self, path: &RemotePath) -> Result<(), GatewayError> {
+        self.inner.make_dir(path).await
+    }
+    async fn upload(
+        &self,
+        path: &RemotePath,
+        src: Box<dyn UploadSource>,
+        progress: ProgressSink,
+    ) -> Result<(), GatewayError> {
+        self.inner.upload(path, src, progress).await
+    }
+    async fn download_range(
+        &self,
+        path: &RemotePath,
+        from: u64,
+        len: u64,
+        sink: &mut (dyn DownloadSink + Send),
+    ) -> Result<u64, GatewayError> {
+        if path.0.ends_with(self.name.as_str())
+            && from >= self.from
+            && self.armed.swap(false, Ordering::SeqCst)
+        {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.download_range(path, from, len, sink).await
+    }
+    async fn delete(&self, path: &RemotePath) -> Result<(), GatewayError> {
+        self.inner.delete(path).await
+    }
+    async fn create_kernel(&self) -> Result<KernelId, GatewayError> {
+        self.inner.create_kernel().await
+    }
+    async fn exec_control(
+        &self,
+        kernel: &KernelId,
+        code: &ControlSnippet,
+        timeout: Duration,
+    ) -> Result<ControlReply, GatewayError> {
+        self.inner.exec_control(kernel, code, timeout).await
+    }
+}
+
+/// Réfuteur (2e revue du lot C), EXF-DAT-004, EXF-ART-004, ENF-RES-005 :
+/// deux collectes du **même** run se chevauchent (double clic, reprise au
+/// démarrage pendant une collecte : `collect_run` ne pose aucun verrou par
+/// run et `recover_interrupted` suppose qu'aucune collecte ne tourne). La
+/// seconde retire le `.part` de la première et passe sa ligne `failed`.
+/// Quelle que soit l'issue (seconde refusée ou non), l'état final doit être
+/// cohérent : une seule copie locale, complète, et la ligne `verified`
+/// pointe sur un fichier dont le contenu est celui du manifeste.
+#[tokio::test(flavor = "multi_thread")]
+async fn refuter_dat_004_overlapping_collections_of_one_run_keep_one_full_verified_copy() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    let big = vec![7u8; 8 * 1024 * 1024 + 10];
+    remote.put_out(&p.run, "x.bin", &big);
+    remote.manifest(&p.run, &[("x.bin", big.len() as u64, sha(&big))]);
+    let gated = Gated {
+        inner: Arc::clone(&remote.session),
+        name: "x.bin".to_owned(),
+        from: 8 * 1024 * 1024,
+        armed: AtomicBool::new(true),
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    };
+    let store = w.open_store().await;
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    let (first, second) = tokio::join!(
+        collect::collect(&gated, &store, &LocalVolume, &target),
+        async {
+            gated.reached.notified().await;
+            let second = collect::collect(&*remote.session, &store, &LocalVolume, &target).await;
+            gated.release.notify_one();
+            second
+        }
+    );
+    let rows = ArtifactRepo::list_by_run(&store, &p.run).await.unwrap();
+    World::close(store).await;
+    let run_local = p.output_dir.join(p.run.as_str());
+    let files = tree(&run_local);
+    let sizes: Vec<(String, u64)> = files
+        .iter()
+        .map(|f| {
+            (
+                f.clone(),
+                std::fs::metadata(run_local.join(f)).unwrap().len(),
+            )
+        })
+        .collect();
+    let ctx = format!(
+        "ligne {:?} ; fichiers {sizes:?} ; 1re {:?} ; 2e {:?}",
+        rows[0],
+        first.as_ref().map(collect::CollectReport::failure_reason),
+        second.as_ref().map(collect::CollectReport::failure_reason),
+    );
+    assert_eq!(rows[0].state, ArtifactState::Verified, "{ctx}");
+    let local = PathBuf::from(rows[0].local_path.clone().unwrap());
+    assert_eq!(
+        std::fs::read(&local).unwrap().len(),
+        big.len(),
+        "la ligne verified pointe sur une copie incomplète : {ctx}"
+    );
+    assert_eq!(files, ["x.bin"], "{ctx}");
+}
+
+/// Réfuteur (2e revue du lot C), EXF-DAT-004 et ENF-PRIV-003 : collecte
+/// rejouée (après un arrêt brutal) alors qu'un artefact déjà `verified` a
+/// été supprimé, et un autre modifié, sur le disque entre-temps. La reprise
+/// ne retélécharge pas un artefact `verified` et le compte encore vérifié :
+/// le rapport dit « tout vérifié » (condition de la suppression de `out/`
+/// sur le runtime pour un projet `sensitive`) alors que la copie locale
+/// n'existe plus ou n'a plus l'empreinte enregistrée. Invariant attendu :
+/// tout artefact `verified` du rapport a un fichier local dont le SHA-256
+/// est celui enregistré.
+#[tokio::test(flavor = "multi_thread")]
+async fn refuter_dat_004_replayed_collection_never_reports_a_vanished_or_altered_copy_verified() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    remote.put_out(&p.run, "a.stl", b"AAA");
+    remote.put_out(&p.run, "c.stl", b"CCC");
+    remote.manifest(
+        &p.run,
+        &[
+            ("a.stl", 3, sha(b"AAA")),
+            ("b.stl", 3, sha(b"BBB")),
+            ("c.stl", 3, sha(b"CCC")),
+        ],
+    );
+    let store = w.open_store().await;
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    // 1re collecte : a et c vérifiés, b absent de out/ (failed).
+    let first = collect::collect(&*remote.session, &store, &LocalVolume, &target)
+        .await
+        .unwrap();
+    assert!(!first.all_verified());
+    let run_local = p.output_dir.join(p.run.as_str());
+    std::fs::remove_file(run_local.join("a.stl")).unwrap();
+    std::fs::write(run_local.join("c.stl"), b"XXX").unwrap();
+    // b arrive ; collecte rejouée.
+    remote.put_out(&p.run, "b.stl", b"BBB");
+    let again = collect::collect(&*remote.session, &store, &LocalVolume, &target)
+        .await
+        .unwrap();
+    World::close(store).await;
+    for a in again
+        .artifacts
+        .iter()
+        .filter(|a| a.state == ArtifactState::Verified)
+    {
+        let local = PathBuf::from(a.local_path.clone().unwrap());
+        let on_disk = std::fs::read(&local).ok().map(|d| sha(&d));
+        assert_eq!(
+            on_disk.as_deref(),
+            a.sha256.as_deref(),
+            "{} compté verified ; all_verified = {}",
+            a.remote_path,
+            again.all_verified()
+        );
+    }
+}
