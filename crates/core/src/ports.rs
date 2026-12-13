@@ -104,7 +104,13 @@ pub trait RuntimeSession: Send + Sync {
     /// `Content-Range` : un corps plus long que la plage est une
     /// [`GatewayError::ContractViolation`] (EXF-COL-011). Le découpage en
     /// plages de 8 Mio, le fichier `.part`, la reprise à l'octet près et la
-    /// vérification du SHA-256 relèvent de l'appelant. Jalon 5.
+    /// vérification du SHA-256 relèvent de l'appelant. Jalon 5, lot A :
+    /// une coupure au milieu de la réponse est relancée par la passerelle
+    /// pour le **reste** de la plage seulement (`Range` qui commence au
+    /// premier octet non écrit), jamais en réécrivant un octet déjà remis
+    /// à `sink`. La taille du fichier distant n'est pas lue ici (décision
+    /// D3 du 2026-12-12) : l'appelant la connaît par `manifest.json`
+    /// (`[{path, size, sha256}]`, 07 §3) ou par [`Self::list_dir`].
     async fn download_range(
         &self,
         path: &RemotePath,
@@ -132,8 +138,15 @@ pub trait RuntimeSession: Send + Sync {
     /// paramètre `colab-runtime-proxy-token` ; `kernel_info_request` /
     /// `kernel_info_reply` avant tout `execute_request`. Une coupure
     /// **avant** l'envoi d'`execute_request` est réessayée (attente
-    /// d'ENF-COL-001, nombre borné) ; une poignée de main refusée par un 404
-    /// rend [`GatewayError::KernelNotFound`]. Une coupure ou un délai
+    /// d'ENF-COL-001, nombre borné). Poignée de main refusée par un 404 :
+    /// corps HTML (page de Jupyter, noyau inconnu) →
+    /// [`GatewayError::KernelNotFound`] ; corps vide →
+    /// [`GatewayError::ProxyTokenRejected`] (jeton du proxy refusé, 04 §3),
+    /// sans nouvelle tentative : le `RuntimeSupervisor` rafraîchit le jeton
+    /// court et rejoue une fois, puis conclut à `KernelNotFound` si le 404
+    /// à corps vide revient avec le jeton neuf (décision D1 du 2026-12-12,
+    /// 04 §3.1). `KernelNotFound` se relance par un noyau neuf, jamais sur
+    /// le même `kernel` (décision D4). Une coupure ou un délai
     /// **après** l'envoi rend [`GatewayError::OutcomeUnknown`], jamais un
     /// renvoi. `timeout` borne l'appel entier. Jalon 5.
     async fn exec_control(

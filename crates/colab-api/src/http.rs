@@ -179,7 +179,7 @@ pub(crate) struct Prepared {
 pub(crate) type PrepareFuture<'a, E> =
     Pin<Box<dyn Future<Output = Result<Prepared, E>> + Send + 'a>>;
 
-fn millis(d: Duration) -> u64 {
+pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -304,7 +304,7 @@ pub(crate) async fn execute<'a, T, E: Display>(
     }
 }
 
-fn log_departure(ctx: &CallCtx<'_>, request_id: Uuid, attempt: u32) {
+pub(crate) fn log_departure(ctx: &CallCtx<'_>, request_id: Uuid, attempt: u32) {
     match ctx.target {
         Target::Rest { path } => {
             tracing::debug!(%request_id, op = ctx.op, attempt, path, "appel sortant");
@@ -315,7 +315,7 @@ fn log_departure(ctx: &CallCtx<'_>, request_id: Uuid, attempt: u32) {
     }
 }
 
-fn log_arrival_ok(
+pub(crate) fn log_arrival_ok(
     ctx: &CallCtx<'_>,
     request_id: Uuid,
     attempt: u32,
@@ -334,7 +334,7 @@ fn log_arrival_ok(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn log_arrival_failed(
+pub(crate) fn log_arrival_failed(
     ctx: &CallCtx<'_>,
     request_id: Uuid,
     attempt: u32,

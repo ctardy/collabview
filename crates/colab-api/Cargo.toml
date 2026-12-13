@@ -22,14 +22,26 @@ async-trait.workspace = true
 # Client HTTP unique, rustls + magasin de certificats du système (ENF-ARC-005).
 reqwest.workspace = true
 # Délais par requête, attentes des relances, limiteur (ENF-COL-001, 004, 005).
-# "time" : `timeout`/`sleep`/`Instant` ; "sync" : `Mutex`, `Notify` (limiteur).
-tokio = { workspace = true, features = ["time", "sync"] }
+# "time" : `timeout`/`sleep`/`Instant` ; "sync" : `Mutex`, `Notify` (limiteur) ;
+# "io-util" : lecture et écriture des trames de la WebSocket du noyau
+# (`AsyncReadExt`/`AsyncWriteExt` sur la connexion promue, EXF-COL-007).
+tokio = { workspace = true, features = ["time", "sync", "io-util"] }
+# Corps des morceaux d'envoi partagés sans copie entre les tentatives
+# (`Bytes`, mémoire bornée d'ENF-PERF-008). Déjà tiré par reqwest et hyper.
+bytes.workspace = true
+# Clé `Sec-WebSocket-Key` et masques des trames du client (RFC 6455 §5.3 :
+# imprévisibles), par le générateur du système déjà lié (collabview-auth).
+getrandom.workspace = true
+# `Sec-WebSocket-Accept` de la poignée de main (RFC 6455 §4.2.2).
+sha1.workspace = true
 # Corps JSON typés de l'API (copie épinglée du contrat, EXF-COL-001).
 serde.workspace = true
 # Encodage et décodage JSON des corps.
 serde_json.workspace = true
-# `connectionInfo.expireTime` (RFC 3339, `google-datetime`) : "parsing".
-time = { workspace = true, features = ["parsing"] }
+# `connectionInfo.expireTime` (RFC 3339, `google-datetime`) : "parsing" ;
+# "formatting" : champ `date` (ISO 8601) de l'en-tête des messages Jupyter
+# envoyés au noyau (EXF-COL-007).
+time = { workspace = true, features = ["parsing", "formatting"] }
 # `request_id` (UUID4) de chaque appel sortant (10 §2, ENF-OBS-001).
 uuid = { workspace = true, features = ["v4"] }
 # Journal de chaque appel sortant et de chaque relance (ENF-OBS-001, ENF-COL-003).
@@ -56,6 +68,9 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 proptest.workspace = true
 # Empreinte SHA-256 de la copie épinglée du contrat (04 §1).
 sha2.workspace = true
+# Dossier temporaire des corps pré-calculés du banc ENF-PERF-008
+# (ENF-TST-004 : jamais un dossier de l'utilisateur).
+tempfile.workspace = true
 
 [lints]
 workspace = true

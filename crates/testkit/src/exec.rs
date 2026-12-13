@@ -4,10 +4,10 @@
 //! du runtime (`launch.lock`, `status.json`, `output.log`…) et de l'issue
 //! vue par le client.
 //!
-//! Branché sur [`crate::fake::FakeColab`] (serveur HTTP : la WebSocket du
-//! noyau arrive au lot A, qui appellera [`crate::fake::FakeColab::run_exec`])
-//! et, sous `test-fakes`, sur `pilot::MemSessions` (port `RuntimeSession`
-//! en mémoire). La table de processus simulée (lancement, `SIGTERM` ignoré,
+//! Branché sur [`crate::fake::FakeColab`] (WebSocket du faux noyau, jalon 5,
+//! lot A : chaque `execute_request` passe par le gestionnaire) et, sous
+//! `test-fakes`, sur `pilot::MemSessions` (port `RuntimeSession` en
+//! mémoire). La table de processus simulée (lancement, `SIGTERM` ignoré,
 //! `SIGKILL` à 10 s) est l'affaire des lots B et C : **aucun comportement
 //! d'exécution n'est fourni ici**. Sans gestionnaire, une exécution est
 //! refusée explicitement, jamais simulée en silence.
@@ -45,15 +45,57 @@ pub enum ExecOutcome {
         /// Sortie (`stream`) de l'extrait.
         output: String,
     },
+    /// Comme [`Self::Replied`], mais la sortie (`stream`, canal iopub)
+    /// arrive **après** `execute_reply` (canal shell), juste avant
+    /// `status: idle` : l'ordre entre canaux n'est pas garanti par le
+    /// protocole de messages Jupyter, seul `idle` clôt la sortie (04 §3.1).
+    RepliedOutputAfterReply {
+        /// Sortie (`stream`) de l'extrait.
+        output: String,
+    },
+    /// `execute_reply` en erreur : l'extrait a levé une exception Python
+    /// (le client rend `ControlStatus::Error`).
+    Raised {
+        /// Nom de l'exception.
+        ename: String,
+        /// Message de l'exception.
+        evalue: String,
+    },
     /// Connexion coupée **après** l'envoi d'`execute_request` (04 §3.1) :
     /// le client rend `OutcomeUnknown`. Le gestionnaire a appliqué, ou
     /// non, les effets du code sur les fichiers : les deux cas sont à
     /// couvrir tant que le diagnostic n° 6 ne tranche pas (04 §8).
     LostAfterSend,
+    /// Aucune réponse après l'envoi d'`execute_request`, connexion gardée
+    /// ouverte : le délai de l'appelant expire **après** l'envoi, le
+    /// client rend `OutcomeUnknown` (EXF-COL-007, « délai après l'envoi »).
+    Hung,
+    /// Connexion coupée **avant** l'envoi d'`execute_request` (poignée de
+    /// main ou `kernel_info`, 04 §3.1 ; point D5 de la relecture du
+    /// 2026-12-12) : rien n'a tourné, le gestionnaire **n'applique aucun
+    /// effet** ; la passerelle réessaie (attente d'ENF-COL-001, nombre
+    /// borné), puis rend `Unreachable` si la borne est épuisée.
+    ///
+    /// Sens par doublure : `pilot::MemSessions` (port en mémoire) rejoue
+    /// le gestionnaire jusqu'à [`PRE_SEND_ATTEMPTS`] fois. Sur le fil
+    /// ([`crate::fake::FakeColab`]), le gestionnaire n'est consulté qu'à la
+    /// réception d'`execute_request`, donc **après** l'envoi : une coupure
+    /// avant l'envoi s'y programme par une panne de la route
+    /// `KernelChannels` (`Fault::CloseConnection`,
+    /// `Fault::WsCutBeforeKernelInfoReply`), et cette issue rendue par le
+    /// gestionnaire y est une violation consignée.
+    LostBeforeSend,
     /// Poignée de main refusée par un 404 (noyau inconnu, décision n° 9 du
-    /// 2026-12-12) : le client rend `KernelNotFound`.
+    /// 2026-12-12) : le client rend `KernelNotFound`. Même remarque que
+    /// [`Self::LostBeforeSend`] pour le faux Colab, où un noyau inconnu
+    /// répond de lui-même 404 (corps HTML).
     KernelNotFound,
 }
+
+/// Tentatives de `pilot::MemSessions::exec_control` sur
+/// [`ExecOutcome::LostBeforeSend`] : 6, comme la passerelle réelle
+/// (`RetryPolicy::max_attempts`, ENF-COL-001).
+pub const PRE_SEND_ATTEMPTS: u32 = 6;
 
 /// Interprète les extraits de contrôle reçus par le faux runtime.
 pub trait ExecHandler: Send + Sync {

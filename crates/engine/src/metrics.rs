@@ -20,7 +20,11 @@
 //!   `stopped`, `lost` ou `failed` ;
 //! - `cu_estimated` : `known_cu` (incrément, fini, ≥ 0),
 //!   `unknown_rate_runtimes`, `minimum` ;
-//! - `error` : `source` (`ipc`, `notice`), `error_code`.
+//! - `error` : `source` (`ipc`, `notice`), `error_code` ;
+//! - `transfer` : `direction` (`upload`, `download`), `bytes` — octets
+//!   bruts d'un fichier transférés par une requête au runtime (envoi
+//!   réussi d'un morceau, octets remis par un téléchargement), émis par
+//!   `collabview-colab` (jalon 5, lot A ; octets transférés d'ENF-OBS-010).
 //!
 //! **Aucune donnée personnelle** : chaque libellé est contrôlé (listes
 //! fermées, ou nom `[a-z][a-z0-9_]*` pour `op`, `[A-Z][A-Z0-9_]*` pour un
@@ -102,6 +106,8 @@ pub struct MetricsSnapshot {
     pub errors: BTreeMap<String, BTreeMap<String, u64>>,
     /// Événements marqués refusés (libellé hors règle, champ absent).
     pub rejected_events: u64,
+    /// Octets transférés par sens (`upload`, `download`).
+    pub transferred_bytes: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -143,6 +149,7 @@ struct Inner {
     session_cu: Estimate,
     errors: BTreeMap<String, BTreeMap<String, u64>>,
     rejected_events: u64,
+    transferred_bytes: BTreeMap<String, u64>,
     /// Natures dont un refus a déjà été journalisé.
     warned_kinds: BTreeSet<&'static str>,
 }
@@ -182,6 +189,7 @@ impl Metrics {
             session_cu: i.session_cu,
             errors: i.errors.clone(),
             rejected_events: i.rejected_events,
+            transferred_bytes: i.transferred_bytes.clone(),
         }
     }
 
@@ -215,6 +223,10 @@ impl Metrics {
                     .unknown_rate_runtimes
                     .max(e.unknown_rate_runtimes);
                 i.session_cu.minimum |= e.minimum;
+            }
+            Measure::Transfer { direction, bytes } => {
+                let total = i.transferred_bytes.entry(direction.to_owned()).or_default();
+                *total = total.saturating_add(bytes);
             }
             Measure::Error { source, code } => {
                 *i.errors
@@ -257,6 +269,10 @@ enum Measure {
     Error {
         source: &'static str,
         code: String,
+    },
+    Transfer {
+        direction: &'static str,
+        bytes: u64,
     },
 }
 
@@ -350,6 +366,7 @@ const KINDS: &[&str] = &[
     "runtime_stopped",
     "cu_estimated",
     "error",
+    "transfer",
 ];
 
 impl Fields {
@@ -441,6 +458,11 @@ impl Fields {
                     .filter(|s| is_name(s, true))
                     .cloned()
                     .ok_or("error_code")?,
+            }),
+            "transfer" => Ok(Measure::Transfer {
+                direction: closed(self.strs.get("direction"), &["upload", "download"])
+                    .ok_or("direction")?,
+                bytes: *self.uints.get("bytes").ok_or("bytes")?,
             }),
             _ => Err("unknown_metric"),
         }

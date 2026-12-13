@@ -49,3 +49,4 @@ pub mod vault;
 
 mod contract;
 mod jupyter_contract;
+mod ws;

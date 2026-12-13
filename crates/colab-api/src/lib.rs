@@ -4,8 +4,10 @@
 //! - [`rest::ColabClient`] implémente le port `ColabControl` : les 7
 //!   opérations REST du §2, typées d'après la copie épinglée du contrat
 //!   (`contract/`, révision [`contract::CONTRACT_REVISION`], EXF-COL-001).
-//! - [`jupyter::JupyterClient`] : requêtes Jupyter du jalon 1 sur un
-//!   runtime (status, contents, files avec `Range`, liste, suppression).
+//! - [`jupyter::JupyterClient`] : port `RuntimeSession` sur le serveur
+//!   Jupyter d'un runtime (status, contents, envoi en flux par morceaux,
+//!   files avec `Range` et téléchargement en flux, liste, suppression,
+//!   noyau et exécution de contrôle par la WebSocket du noyau, jalon 5).
 //! - Relances (ENF-COL-001 à 003), délais (ENF-COL-004), limiteur
 //!   (ENF-COL-005), garde réseau (ENF-COL-011), journal de chaque appel
 //!   sortant (ENF-OBS-001), réponse non conforme → `COLAB_CONTRACT_VIOLATION`
@@ -22,6 +24,8 @@ pub mod rest;
 pub mod retry;
 
 mod http;
+mod jupyter_ws;
+mod transfer;
 mod wire;
 
 pub use config::{ClientConfig, RestLimits, RetryPolicy, Timeouts};

@@ -32,14 +32,17 @@ use collabview_core::colab::{
 };
 use collabview_core::confirm::{ConfirmError, ConfirmRequest};
 use collabview_core::gateway::{
-    Bytes, ControlReply, ControlSnippet, DownloadSink, GatewayError, KernelId, ProgressSink,
-    RemoteEntry, RemoteEntryKind, RemotePath, TRANSFER_CHUNK_BYTES, TransferProgress, UploadSource,
+    Bytes, ControlReply, ControlSnippet, ControlStatus, DownloadSink, GatewayError, KernelId,
+    ProgressSink, RemoteEntry, RemoteEntryKind, RemotePath, TRANSFER_CHUNK_BYTES, TransferProgress,
+    UploadSource,
 };
 use collabview_core::ports::{ColabControl, RuntimeSession, RuntimeSessionFactory, UserConfirm};
 use collabview_core::{RuntimeId, RuntimeName, SecretString};
 use tokio::sync::watch;
 
-use crate::exec::{ExecHandler, ExecOutcome, ExecRequest, RuntimeFiles, SharedExecHandler};
+use crate::exec::{
+    ExecHandler, ExecOutcome, ExecRequest, PRE_SEND_ATTEMPTS, RuntimeFiles, SharedExecHandler,
+};
 use crate::fake::test_epoch;
 
 /// Appel reçu par [`MemColab`].
@@ -788,11 +791,25 @@ impl RuntimeSession for MemSession {
             kernel_id: &kernel.0,
             code: &code.0,
         };
-        match handler.0.execute(&req, &mut MemFiles(files)) {
-            ExecOutcome::Replied { output } => Ok(ControlReply { output }),
-            ExecOutcome::LostAfterSend => Err(GatewayError::OutcomeUnknown),
-            ExecOutcome::KernelNotFound => Err(GatewayError::KernelNotFound),
+        // Coupure avant l'envoi : réessai borné, comme la passerelle réelle
+        // (D5) ; borne épuisée → `Unreachable` sans statut HTTP.
+        for _ in 0..PRE_SEND_ATTEMPTS {
+            return match handler.0.execute(&req, &mut MemFiles(files)) {
+                ExecOutcome::Replied { output }
+                | ExecOutcome::RepliedOutputAfterReply { output } => Ok(ControlReply {
+                    output,
+                    status: ControlStatus::Ok,
+                }),
+                ExecOutcome::Raised { ename, evalue } => Ok(ControlReply {
+                    output: String::new(),
+                    status: ControlStatus::Error { ename, evalue },
+                }),
+                ExecOutcome::LostAfterSend | ExecOutcome::Hung => Err(GatewayError::OutcomeUnknown),
+                ExecOutcome::KernelNotFound => Err(GatewayError::KernelNotFound),
+                ExecOutcome::LostBeforeSend => continue,
+            };
         }
+        Err(GatewayError::Unreachable { http_status: None })
     }
 }
 
@@ -1121,5 +1138,88 @@ impl collabview_core::repo::AppStateRepo for MemPilotStore {
     ) -> Result<Option<collabview_core::clock::UtcDateTime>, collabview_core::repo::StoreError>
     {
         Ok(lock(&self.state).closed_at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issues successives ; ensuite, coupure avant l'envoi.
+    struct Seq(Mutex<VecDeque<ExecOutcome>>);
+
+    impl ExecHandler for Seq {
+        fn execute(&self, _req: &ExecRequest<'_>, _files: &mut dyn RuntimeFiles) -> ExecOutcome {
+            lock(&self.0)
+                .pop_front()
+                .unwrap_or(ExecOutcome::LostBeforeSend)
+        }
+    }
+
+    fn session(outcomes: Vec<ExecOutcome>) -> Arc<dyn RuntimeSession> {
+        let s = MemSessions::new();
+        s.set_exec_handler(Arc::new(Seq(Mutex::new(outcomes.into()))));
+        let conn = ConnectionInfo {
+            url: SecretString::new("https://rt1.fake.colab.dev".to_owned()),
+            token: SecretString::new("t".to_owned()),
+            expire_time: test_epoch(),
+        };
+        match s.open(&conn) {
+            Ok(x) => x,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    async fn exec(s: &Arc<dyn RuntimeSession>) -> Result<ControlReply, GatewayError> {
+        s.exec_control(
+            &KernelId("k".to_owned()),
+            &ControlSnippet("x".to_owned()),
+            Duration::from_secs(1),
+        )
+        .await
+    }
+
+    /// D5 (2026-12-12) : coupures avant l'envoi rejouées par la session en
+    /// mémoire, comme le client réel ; au-delà de `PRE_SEND_ATTEMPTS`,
+    /// `Unreachable` ; après l'envoi, `OutcomeUnknown` sans rejeu.
+    #[tokio::test]
+    async fn exf_col_007_mem_session_replays_cuts_before_send_only() {
+        let s = session(vec![
+            ExecOutcome::LostBeforeSend,
+            ExecOutcome::LostBeforeSend,
+            ExecOutcome::Replied {
+                output: "ok".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            exec(&s).await,
+            Ok(ControlReply {
+                output: "ok".to_owned(),
+                status: ControlStatus::Ok,
+            })
+        );
+        let s = session(vec![]);
+        assert_eq!(
+            exec(&s).await,
+            Err(GatewayError::Unreachable { http_status: None })
+        );
+        let s = session(vec![
+            ExecOutcome::LostAfterSend,
+            ExecOutcome::Replied {
+                output: "jamais".to_owned(),
+            },
+        ]);
+        assert_eq!(exec(&s).await, Err(GatewayError::OutcomeUnknown));
+        let s = session(vec![ExecOutcome::Raised {
+            ename: "E".to_owned(),
+            evalue: "v".to_owned(),
+        }]);
+        assert_eq!(
+            exec(&s).await.map(|r| r.status),
+            Ok(ControlStatus::Error {
+                ename: "E".to_owned(),
+                evalue: "v".to_owned(),
+            })
+        );
     }
 }

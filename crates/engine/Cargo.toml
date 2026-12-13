@@ -40,6 +40,10 @@ tokio-util.workspace = true
 fs4.workspace = true
 # Empreinte SHA-256 des fichiers d'entrée référencés (EXF-PRJ-005).
 sha2.workspace = true
+# Destinataire compteur du téléchargement rejoué après un 404 à corps vide
+# (`DownloadSink`, trait asynchrone du port, jalon 5, lot A) : macro
+# seulement, rien de plus dans le binaire.
+async-trait.workspace = true
 
 [dev-dependencies]
 # Dossiers temporaires : les tests n'écrivent jamais dans les vrais dossiers (ENF-TST-004).

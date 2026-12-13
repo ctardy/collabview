@@ -86,9 +86,9 @@ pub trait RuntimeSession: Send + Sync {
     // Ajouté au jalon 3 (décision du 2026-12-11) : sonde de démarrage `GET /api/status` (06 §2,
     // EXF-RTM-004, ENF-RES-012). Ok(()) sur un 200 ; tout autre statut est une GatewayError.
     async fn status(&self) -> Result<(), GatewayError>;
-    // Ajoutés au jalon 5, lot A0 (décisions du 2026-12-12) : signatures figées ; dans collabview-colab,
-    // make_dir et delete sont livrés, upload, download_range, create_kernel et exec_control rendent
-    // GatewayError::NotImplemented (RUNTIME_OP_NOT_IMPLEMENTED) jusqu'au lot qui les livre.
+    // Ajoutés au jalon 5, lot A0 (décisions du 2026-12-12) : signatures figées ; toutes livrées dans
+    // collabview-colab au lot A (2026-12-12). ControlReply { output, status: ControlStatus } :
+    // Ok, Error { ename, evalue } (exception Python de l'extrait, exécuté) ou Aborted (04 §3.1).
     async fn make_dir(&self, path: &RemotePath) -> Result<(), GatewayError>;
     // Envoi en flux (EXF-COL-010) : morceaux de TRANSFER_CHUNK_BYTES (8 Mio) lus à la demande dans la
     // source, jamais le fichier entier en mémoire ; taille lue ≠ size() annoncée → LocalTransfer.

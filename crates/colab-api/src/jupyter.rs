@@ -1,10 +1,10 @@
-//! Client Jupyter d'un runtime, à travers le proxy Colab (04 §3) :
-//! requêtes du jalon 1 seulement (status, contents, files avec `Range`,
-//! liste, suppression). Le noyau et la WebSocket (`exec_control`), l'envoi
-//! en flux et le téléchargement par plage du port `RuntimeSession` arrivent
-//! au lot A du jalon 5 (d'ici là : `GatewayError::NotImplemented`) ; l'adaptateur complet du port `RuntimeSession` (résolution
-//! d'un `RuntimeName` en `connectionInfo` par le `RuntimeSupervisor`,
-//! téléchargement vérifié) arrive aux jalons 2 et 5.
+//! Client Jupyter d'un runtime, à travers le proxy Colab (04 §3) : status,
+//! contents (dossier, envoi en flux par morceaux, liste, suppression),
+//! files avec `Range` (lecture et téléchargement en flux), noyau
+//! (`POST /api/kernels`) et exécution de contrôle par la WebSocket du
+//! noyau (`jupyter_ws.rs`). L'adaptateur complet du port `RuntimeSession`
+//! (résolution d'un `RuntimeName` en `connectionInfo`, rafraîchissement du
+//! jeton court) est le `RuntimeSupervisor` de `collabview-engine`.
 //!
 //! Constats réels appliqués (CONNAISSANCES) :
 //! - jeton en en-tête `X-Colab-Runtime-Proxy-Token` sur chaque requête ;
@@ -13,43 +13,60 @@
 //! - 404 avec corps vide = jeton du proxy refusé ; 404 avec corps (page
 //!   HTML) = fichier absent : ce critère direct remplace l'appel de contrôle
 //!   `GET /api/status` d'EXF-COL-006 (clause de remplacement de l'exigence) ;
-//! - `Range` → 206 ; `chunk: 1` écrase, les morceaux suivants s'ajoutent.
+//! - `Range` → 206, sans s'appuyer sur `Content-Range` (non relevé) ;
+//!   `chunk: 1` écrase, les morceaux suivants s'ajoutent ;
+//! - l'état d'un noyau n'est **jamais** lu par `GET /api/kernels/{id}`
+//!   (500 juste après la fermeture d'une WebSocket, constaté le
+//!   2026-12-11) : aucune requête de ce client ne l'appelle.
 //!
 //! Le limiteur REST ne s'applique jamais ici (ENF-COL-005). Les requêtes
 //! idempotentes (GET, PUT en une seule requête) sont relancées
-//! (ENF-COL-001) ; un morceau d'envoi et une suppression ne le sont jamais
-//! (ENF-COL-002) : l'envoi entier recommence au morceau 1 (EXF-COL-014).
+//! (ENF-COL-001) ; un morceau d'envoi, une création de noyau et une
+//! suppression ne le sont jamais (ENF-COL-002) : l'envoi entier recommence
+//! au morceau 1 (EXF-COL-014).
 
-use base64::Engine as _;
 use collabview_core::SecretString;
 use collabview_core::colab::ConnectionInfo;
 use collabview_core::gateway::{
-    ControlReply, ControlSnippet, DownloadSink, GatewayError, KernelId, ProgressSink, RemoteEntry,
-    RemoteEntryKind, RemotePath, UploadSource,
+    BytesSource, ControlReply, ControlSnippet, DownloadSink, GatewayError, KernelId, ProgressSink,
+    RemoteEntry, RemoteEntryKind, RemotePath, UploadSource,
 };
 use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue, RANGE};
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
+use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::config::ClientConfig;
 use crate::endpoint::{BuildKind, ClientBuildError, check_runtime_url, log_host};
 use crate::http::{
     CallCtx, HttpFactory, PrepareFuture, Prepared, Reply, Target, Transport, Verdict, execute,
+    log_arrival_failed, log_arrival_ok, log_departure, millis,
 };
+use crate::retry::backoff_delay;
+use crate::transfer::{ProgressMeter, ensure_exhausted, file_body, read_exact, record_transfer};
 
 /// En-tête du jeton du proxy (schéma `ConnectionInfo` du contrat).
-const PROXY_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-colab-runtime-proxy-token");
+pub(crate) const PROXY_TOKEN_HEADER: HeaderName =
+    HeaderName::from_static("x-colab-runtime-proxy-token");
+
+/// Noyau demandé à la création : le noyau par défaut constaté le
+/// 2026-12-11 (CONNAISSANCES, `GET /api/kernelspecs`).
+pub const KERNEL_NAME: &str = "python3";
+
+/// Corps d'une réponse en erreur lu pour la classer (404 vide ou HTML).
+const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// Client Jupyter d'un runtime. Ni l'URL ni le jeton ne sont affichés
 /// (`Debug` et les journaux montrent l'hôte masqué de [`log_host`]).
 pub struct JupyterClient {
-    client: reqwest::Client,
+    pub(crate) client: reqwest::Client,
     base: Url,
-    host: String,
-    token: SecretString,
-    config: ClientConfig,
+    pub(crate) host: String,
+    pub(crate) token: SecretString,
+    pub(crate) config: ClientConfig,
 }
 
 impl std::fmt::Debug for JupyterClient {
@@ -65,7 +82,8 @@ struct JCall<'a> {
     op: &'static str,
     method: Method,
     segments: &'a [&'a str],
-    body: Option<Vec<u8>>,
+    /// Corps partagé sans copie entre les tentatives.
+    body: Option<bytes::Bytes>,
     range: Option<String>,
     idempotent: bool,
     timeout: Duration,
@@ -79,6 +97,13 @@ struct WireModel {
     path: Option<String>,
     size: Option<u64>,
     content: Option<Vec<WireModel>>,
+}
+
+/// Modèle d'un noyau (`POST /api/kernels`, standard Jupyter ; champ
+/// utilisé).
+#[derive(Deserialize)]
+struct WireKernel {
+    id: Option<String>,
 }
 
 fn contract(detail: impl Into<String>) -> GatewayError {
@@ -114,6 +139,48 @@ fn segments(path: &RemotePath, allow_root: bool) -> Result<Vec<&str>, GatewayErr
     Ok(segs)
 }
 
+/// Classement d'une réponse en erreur (04 §4) : `(erreur, relançable,
+/// code, niveau WARN)`.
+fn classify_status(status: u16, body_empty: bool) -> (GatewayError, bool, &'static str, bool) {
+    match status {
+        // Plage hors du fichier : comportement NON OBSERVÉ à travers le proxy
+        // (standard de Jupyter Server) ; erreur explicite, jamais de contenu
+        // vide qui masquerait un fichier tronqué ou remplacé.
+        416 => (
+            GatewayError::RangeNotSatisfiable,
+            false,
+            "RUNTIME_RANGE_NOT_SATISFIABLE",
+            false,
+        ),
+        404 if body_empty => (
+            GatewayError::ProxyTokenRejected,
+            false,
+            "RUNTIME_PROXY_TOKEN_REJECTED",
+            true,
+        ),
+        404 => (
+            GatewayError::FileNotFound,
+            false,
+            "RUNTIME_FILE_NOT_FOUND",
+            true,
+        ),
+        s @ (500 | 502 | 503 | 504) => (
+            GatewayError::Unreachable {
+                http_status: Some(s),
+            },
+            true,
+            "RUNTIME_UNREACHABLE",
+            true,
+        ),
+        s => (
+            GatewayError::Rejected { http_status: s },
+            false,
+            "RUNTIME_REJECTED",
+            false,
+        ),
+    }
+}
+
 /// Classement d'une tentative (04 §4).
 fn judge<T>(
     outcome: Result<Reply, Transport>,
@@ -136,46 +203,38 @@ fn judge<T>(
         }
         Ok(r) => r,
     };
-    match reply.status {
-        200..=299 => match ok(reply) {
+    if (200..=299).contains(&reply.status) {
+        return match ok(reply) {
             Ok(v) => Verdict::Done(v),
             Err(e) => Verdict::Fail {
                 code: "RUNTIME_CONTRACT_VIOLATION",
                 error: e,
                 warn: false,
             },
-        },
-        // Plage hors du fichier : comportement NON OBSERVÉ à travers le proxy
-        // (standard de Jupyter Server) ; erreur explicite, jamais de contenu
-        // vide qui masquerait un fichier tronqué ou remplacé.
-        416 => Verdict::Fail {
-            code: "RUNTIME_RANGE_NOT_SATISFIABLE",
-            error: GatewayError::RangeNotSatisfiable,
-            warn: false,
-        },
-        404 if reply.body.is_empty() => Verdict::Fail {
-            code: "RUNTIME_PROXY_TOKEN_REJECTED",
-            error: GatewayError::ProxyTokenRejected,
-            warn: true,
-        },
-        404 => Verdict::Fail {
-            code: "RUNTIME_FILE_NOT_FOUND",
-            error: GatewayError::FileNotFound,
-            warn: true,
-        },
-        s @ (500 | 502 | 503 | 504) => Verdict::Retry {
-            code: "RUNTIME_UNREACHABLE",
-            error: GatewayError::Unreachable {
-                http_status: Some(s),
-            },
+        };
+    }
+    match classify_status(reply.status, reply.body.is_empty()) {
+        (error, true, code, _) => Verdict::Retry {
+            code,
+            error,
             retry_after: reply.retry_after(),
         },
-        s => Verdict::Fail {
-            code: "RUNTIME_REJECTED",
-            error: GatewayError::Rejected { http_status: s },
-            warn: false,
-        },
+        (error, false, code, warn) => Verdict::Fail { code, error, warn },
     }
+}
+
+/// Issue d'une tentative de téléchargement en flux.
+enum Streamed {
+    /// Réponse 206 lue jusqu'au bout.
+    Done,
+    /// Réponse en erreur (statut, corps vide ?).
+    Status(u16, bool),
+    /// Coupure ou délai, avant ou pendant le corps.
+    Transport(Transport),
+    /// Écriture locale impossible (jamais relancée).
+    Local(GatewayError),
+    /// Corps plus long que la plage, ou 200 (plage ignorée).
+    Contract(&'static str),
 }
 
 impl JupyterClient {
@@ -203,7 +262,7 @@ impl JupyterClient {
         })
     }
 
-    fn url(&self, segments: &[&str]) -> Result<Url, GatewayError> {
+    pub(crate) fn url(&self, segments: &[&str]) -> Result<Url, GatewayError> {
         let mut url = self.base.clone();
         url.set_query(None);
         url.path_segments_mut()
@@ -211,6 +270,24 @@ impl JupyterClient {
             .pop_if_empty()
             .extend(segments);
         Ok(url)
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        url: Url,
+        range: Option<&str>,
+    ) -> Result<reqwest::Request, GatewayError> {
+        let mut req = reqwest::Request::new(method, url);
+        let mut token = HeaderValue::from_str(self.token.expose_secret())
+            .map_err(|_| contract("jeton du proxy non représentable en en-tête"))?;
+        token.set_sensitive(true);
+        req.headers_mut().insert(PROXY_TOKEN_HEADER, token);
+        if let Some(r) = range {
+            let v = HeaderValue::from_str(r).map_err(|_| contract("en-tête Range invalide"))?;
+            req.headers_mut().insert(RANGE, v);
+        }
+        Ok(req)
     }
 
     async fn call<T>(
@@ -238,16 +315,7 @@ impl JupyterClient {
                     c.range.clone(),
                 );
                 Box::pin(async move {
-                    let mut req = reqwest::Request::new(method, url);
-                    let mut token = HeaderValue::from_str(self.token.expose_secret())
-                        .map_err(|_| contract("jeton du proxy non représentable en en-tête"))?;
-                    token.set_sensitive(true);
-                    req.headers_mut().insert(PROXY_TOKEN_HEADER, token);
-                    if let Some(r) = range {
-                        let v = HeaderValue::from_str(&r)
-                            .map_err(|_| contract("en-tête Range invalide"))?;
-                        req.headers_mut().insert(RANGE, v);
-                    }
+                    let mut req = self.request(method, url, range.as_deref())?;
                     if let Some(b) = body {
                         req.headers_mut()
                             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -297,7 +365,9 @@ impl JupyterClient {
                 op: "contents_put_dir",
                 method: Method::PUT,
                 segments: &all,
-                body: Some(json!({"type": "directory"}).to_string().into_bytes()),
+                body: Some(bytes::Bytes::from(
+                    json!({"type": "directory"}).to_string().into_bytes(),
+                )),
                 range: None,
                 // PUT en une seule requête : idempotent (04 §4).
                 idempotent: true,
@@ -308,50 +378,96 @@ impl JupyterClient {
         .await
     }
 
-    /// Envoie un fichier (`format: "base64"`). Jusqu'à `upload_chunk`
-    /// octets : une requête sans `chunk`, relancée si besoin. Au-delà :
-    /// morceaux `chunk` = 1, 2, … puis −1, jamais rejoués seuls ; un échec
-    /// interrompt l'envoi, qui doit recommencer au morceau 1 (EXF-COL-014).
+    /// Envoie un fichier en mémoire : [`Self::upload`] sur une
+    /// [`BytesSource`], sans suivi de progression.
     ///
     /// # Errors
     /// [`GatewayError`] selon 04 §4.
     pub async fn put_file(&self, path: &RemotePath, data: &[u8]) -> Result<(), GatewayError> {
+        self.upload(
+            path,
+            Box::new(BytesSource::new(data.to_vec())),
+            std::sync::Arc::new(|_| {}),
+        )
+        .await
+    }
+
+    /// Envoi **en flux** (`PUT contents`, `format: "base64"`, 04 §3,
+    /// EXF-COL-010). Jusqu'à `upload_chunk` octets (8 Mio,
+    /// [`collabview_core::gateway::TRANSFER_CHUNK_BYTES`]) : une requête
+    /// sans `chunk`, relancée si besoin (idempotente). Au-delà : morceaux
+    /// `chunk` = 1, 2, … puis −1, lus à la demande dans `src` (le morceau
+    /// suivant n'est lu qu'après la réponse au précédent : contre-pression,
+    /// au plus deux morceaux en mémoire, ENF-PERF-008), jamais rejoués
+    /// seuls ; un échec interrompt l'envoi, journalisé en `WARN`, que
+    /// l'appelant recommence au morceau 1 avec une source neuve
+    /// (EXF-COL-014). Une source plus courte ou plus longue que sa taille
+    /// annoncée est refusée avant le dernier morceau (`LocalTransfer`).
+    /// Progression au plus toutes les 250 ms, plus l'événement final
+    /// (EXF-COL-013).
+    ///
+    /// # Errors
+    /// [`GatewayError`] selon 04 §4 ; [`GatewayError::LocalTransfer`].
+    pub async fn upload(
+        &self,
+        path: &RemotePath,
+        mut src: Box<dyn UploadSource>,
+        progress: ProgressSink,
+    ) -> Result<(), GatewayError> {
         let segs = segments(path, false)?;
         let all: Vec<&str> = ["api", "contents"].into_iter().chain(segs).collect();
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let chunk_size = self.config.upload_chunk.max(1);
-        if data.len() <= chunk_size {
-            let body = json!({"type": "file", "format": "base64", "content": b64.encode(data)});
-            return self
-                .call(
-                    JCall {
-                        op: "contents_put",
-                        method: Method::PUT,
-                        segments: &all,
-                        body: Some(body.to_string().into_bytes()),
-                        range: None,
-                        idempotent: true,
-                        timeout: self.config.timeouts.transfer,
-                    },
-                    |_| Ok(()),
-                )
-                .await;
+        let total = src.size();
+        let chunk = u64::try_from(self.config.upload_chunk.max(1)).unwrap_or(u64::MAX);
+        let started = Instant::now();
+        let mut meter = ProgressMeter::new(total);
+        if total <= chunk {
+            let data = read_exact(src.as_mut(), total, 0, total).await?;
+            ensure_exhausted(src.as_mut(), total).await?;
+            let body = file_body(&data, None);
+            drop(data);
+            self.call(
+                JCall {
+                    op: "contents_put",
+                    method: Method::PUT,
+                    segments: &all,
+                    body: Some(body),
+                    range: None,
+                    // PUT en une seule requête : idempotent (04 §4).
+                    idempotent: true,
+                    timeout: self.config.timeouts.transfer,
+                },
+                |_| Ok(()),
+            )
+            .await?;
+            record_transfer("contents_put", "upload", &self.host, total);
+            if let Some(e) = meter.observe(total, started.elapsed(), true) {
+                progress(e);
+            }
+            return Ok(());
         }
-        let count = data.len().div_ceil(chunk_size);
-        for (i, part) in data.chunks(chunk_size).enumerate() {
-            let number: i64 = if i + 1 == count {
+        let count = total.div_ceil(chunk);
+        let mut sent: u64 = 0;
+        for index in 1..=count {
+            let last = index == count;
+            let want = chunk.min(total - sent);
+            let data = read_exact(src.as_mut(), want, sent, total).await?;
+            if last {
+                ensure_exhausted(src.as_mut(), total).await?;
+            }
+            let number = if last {
                 -1
             } else {
-                i64::try_from(i + 1).map_err(|_| contract("numéro de morceau hors limites"))?
+                i64::try_from(index).map_err(|_| contract("numéro de morceau hors limites"))?
             };
-            let body = json!({"type": "file", "format": "base64", "content": b64.encode(part), "chunk": number});
-            let sent = self
+            let body = file_body(&data, Some(number));
+            drop(data);
+            let put = self
                 .call(
                     JCall {
                         op: "contents_put_chunk",
                         method: Method::PUT,
                         segments: &all,
-                        body: Some(body.to_string().into_bytes()),
+                        body: Some(body),
                         range: None,
                         // Un morceau n'est jamais rejoué seul (04 §4).
                         idempotent: false,
@@ -360,15 +476,23 @@ impl JupyterClient {
                     |_| Ok(()),
                 )
                 .await;
-            if let Err(e) = sent {
+            if let Err(e) = put {
                 tracing::warn!(
+                    op = "contents_put_chunk",
                     host = self.host.as_str(),
-                    chunk = i + 1,
+                    chunk = index,
                     chunks = count,
+                    sent_bytes = sent,
+                    total_bytes = total,
                     error = %e,
-                    "envoi par morceaux interrompu : il faut le recommencer au morceau 1"
+                    "envoi par morceaux interrompu : il faut le recommencer au morceau 1 (EXF-COL-014)"
                 );
                 return Err(e);
+            }
+            sent += want;
+            record_transfer("contents_put_chunk", "upload", &self.host, want);
+            if let Some(e) = meter.observe(sent, started.elapsed(), last) {
+                progress(e);
             }
         }
         Ok(())
@@ -413,6 +537,218 @@ impl JupyterClient {
             },
         )
         .await
+    }
+
+    /// Téléchargement **en flux** de `[from, from + len)` vers `sink`
+    /// (`GET files` avec `Range`, 206, EXF-COL-011) : chaque fragment reçu
+    /// est remis à `sink` aussitôt (rien n'est gardé en mémoire au-delà
+    /// d'un fragment du réseau). La longueur reçue est contrôlée sans
+    /// `Content-Range` (non relevé à travers le proxy) : un corps plus long
+    /// que la plage est une violation du contrat, sans que l'excédent soit
+    /// remis. Une coupure ou un délai (120 s par tentative, ENF-COL-004),
+    /// même au milieu du corps, est relancé (ENF-COL-001) pour le **reste**
+    /// de la plage seulement : aucun octet n'est remis deux fois. Le délai
+    /// ne s'applique jamais pendant une écriture de `sink` (une écriture
+    /// interrompue laisserait un nombre d'octets inconnu). Rend le nombre
+    /// d'octets remis : moins que `len` à la fin du fichier.
+    ///
+    /// # Errors
+    /// [`GatewayError`] selon 04 §4 ; [`GatewayError::LocalTransfer`] de
+    /// `sink`, jamais relancée.
+    pub async fn download_range(
+        &self,
+        path: &RemotePath,
+        from: u64,
+        len: u64,
+        sink: &mut (dyn DownloadSink + Send),
+    ) -> Result<u64, GatewayError> {
+        let segs = segments(path, false)?;
+        if len == 0 {
+            return Ok(0);
+        }
+        let end = from
+            .checked_add(len - 1)
+            .ok_or_else(|| contract("plage au-delà de 2^64 octets"))?;
+        let all: Vec<&str> = ["files"].into_iter().chain(segs).collect();
+        let url = self.url(&all)?;
+        let ctx = CallCtx {
+            op: "files_download_range",
+            target: Target::Runtime { host: &self.host },
+            idempotent: true,
+            timeout: self.config.timeouts.transfer,
+            policy: self.config.retry,
+            deadline: None,
+        };
+        let request_id = Uuid::new_v4();
+        let started = Instant::now();
+        let mut written: u64 = 0;
+        let mut attempt: u32 = 1;
+        let mut retry_index: u32 = 0;
+        loop {
+            let before = written;
+            log_departure(&ctx, request_id, attempt);
+            let t0 = Instant::now();
+            let outcome = self
+                .stream_range(
+                    &url,
+                    from + written,
+                    end,
+                    len,
+                    &mut written,
+                    sink,
+                    t0 + ctx.timeout,
+                )
+                .await;
+            let duration_ms = millis(t0.elapsed());
+            if written > before {
+                record_transfer(ctx.op, "download", &self.host, written - before);
+            }
+            let (error, retry, code, warn, status, transport) = match outcome {
+                Streamed::Done => {
+                    log_arrival_ok(&ctx, request_id, attempt, Some(206), duration_ms);
+                    return Ok(written);
+                }
+                Streamed::Status(s, empty) => {
+                    let (e, r, c, w) = if s == 200 || (200..=299).contains(&s) {
+                        (
+                            contract(format!("plage demandée, réponse {s} au lieu de 206")),
+                            false,
+                            "RUNTIME_CONTRACT_VIOLATION",
+                            false,
+                        )
+                    } else {
+                        classify_status(s, empty)
+                    };
+                    (e, r, c, w, Some(s), None)
+                }
+                Streamed::Transport(t) => {
+                    let e = match t {
+                        Transport::Timeout => GatewayError::Timeout,
+                        Transport::Network => GatewayError::Unreachable { http_status: None },
+                    };
+                    let c = match t {
+                        Transport::Timeout => "TIMEOUT",
+                        Transport::Network => "RUNTIME_UNREACHABLE",
+                    };
+                    (e, true, c, true, None, Some(t))
+                }
+                Streamed::Local(e) => (e, false, "TRANSFER_LOCAL_IO", false, Some(206), None),
+                Streamed::Contract(d) => (
+                    contract(d),
+                    false,
+                    "RUNTIME_CONTRACT_VIOLATION",
+                    false,
+                    Some(206),
+                    None,
+                ),
+            };
+            log_arrival_failed(
+                &ctx,
+                request_id,
+                attempt,
+                status,
+                transport,
+                duration_ms,
+                code,
+                warn,
+            );
+            if !retry {
+                return Err(error);
+            }
+            let wait = backoff_delay(&ctx.policy, retry_index, fastrand::f64(), None);
+            retry_index += 1;
+            let past_deadline = started.elapsed().saturating_add(wait) > ctx.policy.deadline;
+            if attempt >= ctx.policy.max_attempts || past_deadline {
+                tracing::error!(
+                    %request_id,
+                    op = ctx.op,
+                    attempts = attempt,
+                    error_code = code,
+                    written_bytes = written,
+                    deadline_reached = past_deadline,
+                    error = %error,
+                    "relances épuisées"
+                );
+                return Err(error);
+            }
+            attempt += 1;
+            tracing::warn!(
+                %request_id,
+                metric = "retry",
+                op = ctx.op,
+                attempt,
+                wait_ms = millis(wait),
+                error_code = code,
+                resume_at = written,
+                "relance pour le reste de la plage"
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Une tentative de téléchargement : `bytes=start-end`, corps remis à
+    /// `sink` au fil de l'eau ; `written` avance à chaque fragment remis.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_range(
+        &self,
+        url: &Url,
+        start: u64,
+        end: u64,
+        len: u64,
+        written: &mut u64,
+        sink: &mut (dyn DownloadSink + Send),
+        deadline: Instant,
+    ) -> Streamed {
+        let req = match self.request(
+            Method::GET,
+            url.clone(),
+            Some(&format!("bytes={start}-{end}")),
+        ) {
+            Ok(r) => r,
+            Err(e) => return Streamed::Local(e),
+        };
+        let mut resp = match tokio::time::timeout_at(deadline, self.client.execute(req)).await {
+            Err(_) => return Streamed::Transport(Transport::Timeout),
+            Ok(Err(e)) if e.is_timeout() => return Streamed::Transport(Transport::Timeout),
+            Ok(Err(_)) => return Streamed::Transport(Transport::Network),
+            Ok(Ok(r)) => r,
+        };
+        let status = resp.status().as_u16();
+        if status != 206 {
+            let mut size = 0_usize;
+            loop {
+                match tokio::time::timeout_at(deadline, resp.chunk()).await {
+                    Err(_) => return Streamed::Transport(Transport::Timeout),
+                    Ok(Err(_)) => return Streamed::Transport(Transport::Network),
+                    Ok(Ok(None)) => break,
+                    Ok(Ok(Some(part))) => {
+                        size = size.saturating_add(part.len());
+                        if size > MAX_ERROR_BODY {
+                            break;
+                        }
+                    }
+                }
+            }
+            return Streamed::Status(status, size == 0);
+        }
+        loop {
+            let part = match tokio::time::timeout_at(deadline, resp.chunk()).await {
+                Err(_) => return Streamed::Transport(Transport::Timeout),
+                Ok(Err(_)) => return Streamed::Transport(Transport::Network),
+                Ok(Ok(None)) => return Streamed::Done,
+                Ok(Ok(Some(p))) => p,
+            };
+            let n = u64::try_from(part.len()).unwrap_or(u64::MAX);
+            if written.saturating_add(n) > len {
+                return Streamed::Contract("206 plus long que la plage demandée");
+            }
+            // Hors délai : une écriture locale interrompue laisserait un
+            // nombre d'octets écrits inconnu.
+            if let Err(e) = sink.write(&part).await {
+                return Streamed::Local(e);
+            }
+            *written += n;
+        }
     }
 
     /// Liste un dossier (`GET contents`) ; chemin vide = racine `/`.
@@ -486,6 +822,59 @@ impl JupyterClient {
         )
         .await
     }
+
+    /// Crée un noyau `python3` (`POST {url}/api/kernels`, standard Jupyter,
+    /// décision n° 9 du 2026-12-12). Jamais relancée : une seconde création
+    /// ferait un second noyau (non idempotent, ENF-COL-002). L'identifiant
+    /// rendu doit être fait de lettres, chiffres et tirets (UUID de
+    /// Jupyter) : il entre dans le chemin de la WebSocket.
+    ///
+    /// # Errors
+    /// [`GatewayError`] selon 04 §4 ; réponse sans `id` exploitable :
+    /// violation du contrat.
+    pub async fn create_kernel(&self) -> Result<KernelId, GatewayError> {
+        self.call(
+            JCall {
+                op: "kernels_create",
+                method: Method::POST,
+                segments: &["api", "kernels"],
+                body: Some(bytes::Bytes::from(
+                    json!({"name": KERNEL_NAME}).to_string().into_bytes(),
+                )),
+                range: None,
+                idempotent: false,
+                timeout: self.config.timeouts.runtime,
+            },
+            |reply| {
+                let k: WireKernel = serde_json::from_slice(&reply.body).map_err(|e| {
+                    contract(format!("modèle de noyau illisible ({:?})", e.classify()))
+                })?;
+                let id =
+                    k.id.filter(|id| {
+                        !id.is_empty()
+                            && id.len() <= 128
+                            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+                    .ok_or_else(|| contract("modèle de noyau : `id` absent ou invalide"))?;
+                Ok(KernelId(id))
+            },
+        )
+        .await
+    }
+
+    /// Exécution d'un court extrait de contrôle par la WebSocket du noyau
+    /// (EXF-COL-007, voir `jupyter_ws.rs`).
+    ///
+    /// # Errors
+    /// [`GatewayError`] : voir `RuntimeSession::exec_control`.
+    pub async fn exec_control(
+        &self,
+        kernel: &KernelId,
+        code: &ControlSnippet,
+        timeout: Duration,
+    ) -> Result<ControlReply, GatewayError> {
+        self.ws_exec_control(kernel, code, timeout).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -513,21 +902,21 @@ impl collabview_core::ports::RuntimeSession for JupyterClient {
 
     async fn upload(
         &self,
-        _path: &RemotePath,
-        _src: Box<dyn UploadSource>,
-        _progress: ProgressSink,
+        path: &RemotePath,
+        src: Box<dyn UploadSource>,
+        progress: ProgressSink,
     ) -> Result<(), GatewayError> {
-        Err(not_implemented(&self.host, "upload"))
+        JupyterClient::upload(self, path, src, progress).await
     }
 
     async fn download_range(
         &self,
-        _path: &RemotePath,
-        _from: u64,
-        _len: u64,
-        _sink: &mut (dyn DownloadSink + Send),
+        path: &RemotePath,
+        from: u64,
+        len: u64,
+        sink: &mut (dyn DownloadSink + Send),
     ) -> Result<u64, GatewayError> {
-        Err(not_implemented(&self.host, "download_range"))
+        JupyterClient::download_range(self, path, from, len, sink).await
     }
 
     async fn delete(&self, path: &RemotePath) -> Result<(), GatewayError> {
@@ -535,30 +924,17 @@ impl collabview_core::ports::RuntimeSession for JupyterClient {
     }
 
     async fn create_kernel(&self) -> Result<KernelId, GatewayError> {
-        Err(not_implemented(&self.host, "create_kernel"))
+        JupyterClient::create_kernel(self).await
     }
 
     async fn exec_control(
         &self,
-        _kernel: &KernelId,
-        _code: &ControlSnippet,
-        _timeout: Duration,
+        kernel: &KernelId,
+        code: &ControlSnippet,
+        timeout: Duration,
     ) -> Result<ControlReply, GatewayError> {
-        Err(not_implemented(&self.host, "exec_control"))
+        JupyterClient::exec_control(self, kernel, code, timeout).await
     }
-}
-
-/// Opération du port `RuntimeSession` dont l'adaptateur réel arrive au
-/// lot A du jalon 5 (envoi en flux, téléchargement par plage, noyau et
-/// WebSocket) : erreur explicite, journalisée, jamais une valeur feinte.
-fn not_implemented(host: &str, operation: &'static str) -> GatewayError {
-    tracing::error!(
-        op = operation,
-        host,
-        error_code = "RUNTIME_OP_NOT_IMPLEMENTED",
-        "opération Jupyter non implémentée au lot A0 du jalon 5"
-    );
-    GatewayError::NotImplemented { operation }
 }
 
 /// Ouvre un [`JupyterClient`] par `connectionInfo` (port

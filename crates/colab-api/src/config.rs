@@ -107,7 +107,8 @@ impl Default for ClientConfig {
             retry: RetryPolicy::default(),
             limits: RestLimits::default(),
             wait_poll_interval: Duration::from_secs(5),
-            upload_chunk: 8 * 1024 * 1024,
+            upload_chunk: usize::try_from(collabview_core::gateway::TRANSFER_CHUNK_BYTES)
+                .unwrap_or(usize::MAX),
         }
     }
 }
