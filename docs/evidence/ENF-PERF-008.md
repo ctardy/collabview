@@ -36,6 +36,17 @@ téléchargement passe de 0,977 à 0,824 entre les deux séries : le critère
 est tenu deux fois, mais la marge n'est pas établie. À remesurer sur le
 runner CI (référence de 11 §1).
 
+**Banc sur le runner CI** (décision du 2026-12-13) : job `perf-transfer` de
+`.github/workflows/ci.yml` (`windows-latest`, `curl.exe` de Windows, type du
+runner affiché avant la mesure), même commande, en échec sous 0,80. Le
+seuil n'est jamais abaissé. Risque connu : la mesure locale du
+téléchargement (0,824) a **peu de marge**, et un runner partagé est lui
+aussi soumis à la charge de ses voisins ; si le job échoue sans changement
+de code, la piste est le protocole, pas le seuil : client et `curl` alternent déjà
+à chaque répétition ; comparer la médiane des rapports par paire (au lieu
+du rapport des médianes) et augmenter le nombre de répétitions. Premier résultat sur le
+runner : à relever à la première exécution du job.
+
 Commande (profil `release` du `Cargo.toml` racine, 11 §3 ; poste de
 `docs/perf-budgets.md` §1 ; `curl` 8.21.0 du `PATH`) :
 

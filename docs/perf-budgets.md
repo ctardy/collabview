@@ -77,13 +77,13 @@ nouvelle).
 | ENF-PERF-001 | Données distantes affichées ≤ 4 s | 1 685 ms | ≤ 4 s | tenu ; 1 lancement sur 5 à 3 244 ms |
 | ENF-PERF-002 | Processus principal ≤ 80 Mio au repos après 1 h | 29,0 Mio (ensemble de travail) **après 60 s** | à fixer au jalon 7 | mesure après 1 h (CI nocturne) : **à mesurer au jalon 7** |
 | ENF-PERF-002 | Webview comprise ≤ 350 Mio | 342,9 Mio (somme des ensembles de travail, 8 processus) **après 60 s** | à fixer au jalon 7 | à 2 % du budget dès 60 s, avant toute donnée de run : **risque** ; **à mesurer au jalon 7** (après 1 h) |
-| ENF-PERF-003 | Binaire principal ≤ 20 Mio | **Jalon 5, lot A (2026-12-13, `cargo build --release --locked -p collabview-app -p collabview-cli`, sans `test-fakes`, `ui/dist` reconstruit juste avant)**, profil de 11 §3 : `collabview-app.exe` 20 727 808 o (**19,77 Mio**) ; `collabview-cli.exe` 8 369 664 o (7,98 Mio). Même code **sans** ce profil (surcharges `CARGO_PROFILE_RELEASE_LTO=false`, `CODEGEN_UNITS=16`, `STRIP=none`) : 23 257 600 o (22,18 Mio) et 9 485 312 o. Mesure précédente (jalon 4, profil par défaut) : 22 784 512 o (21,73 Mio) | ≤ 20 Mio chacun | **tenu** pour les deux, marge faible pour `collabview-app.exe` (0,23 Mio) ; budget **non élargi**. Sans le profil, le binaire dépasserait le seuil d'échec de 11 §1 (22,0 Mio) : le profil est désormais nécessaire |
+| ENF-PERF-003 | Binaire principal ≤ 20 Mio | **Jalon 5, lot A (2026-12-13, `cargo build --release --locked -p collabview-app -p collabview-cli`, sans `test-fakes`, `ui/dist` reconstruit juste avant)**, profil de 11 §3 : `collabview-app.exe` 20 727 808 o (**19,77 Mio**) ; `collabview-cli.exe` 8 369 664 o (7,98 Mio) ; après les corrections de la relecture : 20 657 664 o (19,70 Mio) et 8 333 312 o (§4.3). Même code **sans** ce profil (surcharges `CARGO_PROFILE_RELEASE_LTO=false`, `CODEGEN_UNITS=16`, `STRIP=none`) : 23 257 600 o (22,18 Mio) et 9 485 312 o. Mesure précédente (jalon 4, profil par défaut) : 22 784 512 o (21,73 Mio) | ≤ 20 Mio chacun | **tenu** pour les deux, marge faible pour `collabview-app.exe` (0,23 Mio) ; budget **non élargi**. Sans le profil, le binaire dépasserait le seuil d'échec de 11 §1 (22,0 Mio) : le profil est désormais nécessaire. **Contrôle `[ci]` en place depuis le jalon 5, lot A** (job `release-features` de `.github/workflows/ci.yml`, même build release : échec si l'un des deux `.exe` dépasse 20 971 520 o) |
 | ENF-PERF-003 | Installateur ≤ 25 Mio, par format | aucun installateur | — | **à mesurer au jalon 7** (formats MSI / NSIS non encore produits) |
 | ENF-PERF-004 | IPC locale p95 ≤ 50 ms | jalon 4 (2026-12-12, release instrumenté, médiane de 5 p95) : `notice_list` 3,5 ms ; `settings_get` 3,4 ms ; `auth_status` 3,8 ms ; `project_list` 3,8 ms ; `data_status` 4,8 ms | ≤ 50 ms | **tenu** (`docs/evidence/ENF-PERF-004.md`) ; « pendant une écriture de sortie soutenue » : **à mesurer au jalon 5** (critère découpé, 11 §2) |
 | ENF-PERF-005 | 2 Mio/s soutenus 60 s | — | — | **à mesurer au jalon 5** (sortie en direct) |
 | ENF-PERF-006 | Interaction ≤ 100 ms pendant le flux ; ≤ 2 000 lignes | — | — | **à mesurer au jalon 5** |
 | ENF-PERF-007 | Page de 50 runs ≤ 100 ms avec 100 000 runs | jalon 4 (2026-12-12, release) : première page 0,53 ms ; page après 50 000 runs 8,0 ms (`collabview-store`, hors IPC : aucune commande ne liste les runs avant `run_list`, jalon 5) | ≤ 100 ms | **tenu** (`docs/evidence/ENF-PERF-007.md`) ; latence IPC d'une page lue en base (`project_list`) : `ENF-PERF-004.md` |
-| ENF-PERF-008 | Débit ≥ 80 % de `curl` | jalon 5, lot A, banc 512 Mio sur faux Colab, 2 séries de 5 (`docs/evidence/ENF-PERF-008.md`) : envoi 1,366 puis 1,554 ; téléchargement 0,977 puis 0,824 | ≥ 80 % | **tenu** ; marge faible au téléchargement sur ce poste non isolé, à remesurer sur le runner CI |
+| ENF-PERF-008 | Débit ≥ 80 % de `curl` | jalon 5, lot A, banc 512 Mio sur faux Colab, 2 séries de 5 (`docs/evidence/ENF-PERF-008.md`) : envoi 1,366 puis 1,554 ; téléchargement 0,977 puis 0,824 | ≥ 80 % | **tenu** ; marge faible au téléchargement sur ce poste non isolé ; le banc tourne désormais sur le runner CI (job `perf-transfer`, échec sous 0,80), référence de 11 §1 |
 | ENF-PERF-009 | Sortie ≤ 10 Mio par run, pages ≤ 1 Mio | — | — | `[test]` du **jalon 5** |
 | ENF-PERF-010 | ≤ 1 `runtimes.list` par minute au repos | 0 appel en 60 s de repos (5 lancements) | ≤ 1 / min | observé ; preuve officielle : `[test]` sur 1 h simulée, **jalon 3** |
 
@@ -159,7 +159,15 @@ Lignes JSON complètes : sortie du banc (`PERF_OUT`), reproduites dans
 
 ### 4.3 Tailles
 
-Jalon 5, lot A (2026-12-13), profil de 11 §3 :
+Jalon 5, lot A, après les corrections de la relecture (2026-12-13, vers
+09:00 UTC), profil de 11 §3 :
+
+```
+20657664 target/perf/release/collabview-app.exe
+8333312  target/perf/release/collabview-cli.exe
+```
+
+Jalon 5, lot A, avant la relecture (2026-12-13), profil de 11 §3 :
 
 ```
 20727808 target/perf/release/collabview-app.exe
