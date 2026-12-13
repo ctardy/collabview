@@ -62,8 +62,10 @@ collabview-colab = { path = ".", features = ["test-fakes"] }
 # Faux Colab, horloge simulée, faux jeton, capture des journaux (04 §8).
 collabview-testkit.workspace = true
 # Exécuteur des tests asynchrones : "macros" (`#[tokio::test]`), "rt",
-# "rt-multi-thread" (test de concurrence ENF-COL-005).
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+# "rt-multi-thread" (test de concurrence ENF-COL-005), "test-util"
+# (`start_paused` de `limiter_stress`, déclarée ici pour que la crate se
+# teste seule, sans l'unification du workspace).
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 # Test de propriétés de la fonction d'attente (ENF-COL-001, ENF-TST-006).
 proptest.workspace = true
 # Empreinte SHA-256 de la copie épinglée du contrat (04 §1).

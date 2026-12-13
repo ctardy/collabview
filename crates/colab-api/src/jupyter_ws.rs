@@ -39,8 +39,8 @@ use collabview_core::gateway::{
 };
 use reqwest::Method;
 use reqwest::header::{
-    CONNECTION, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
-    SEC_WEBSOCKET_VERSION, UPGRADE,
+    CONNECTION, HeaderMap, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS,
+    SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
 };
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
@@ -525,20 +525,11 @@ impl JupyterClient {
             failed(Some(status), None, code, true);
             return Err(Fail::Before { error, retry, code });
         }
-        let header = |name| {
-            resp.headers()
-                .get(name)
-                .and_then(|v: &HeaderValue| v.to_str().ok())
-                .map(str::to_owned)
-        };
-        let upgrade_ok = header(UPGRADE).is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
-        let accept_ok = header(SEC_WEBSOCKET_ACCEPT).as_deref() == Some(accept_key(&key).as_str());
-        let no_protocol = header(SEC_WEBSOCKET_PROTOCOL).is_none();
-        if !(upgrade_ok && accept_ok && no_protocol) {
+        if let Some(problem) = handshake_problem(resp.headers(), &key) {
             failed(Some(status), None, "RUNTIME_CONTRACT_VIOLATION", false);
-            return Err(contract(
-                "poignée de main WebSocket non conforme (Upgrade, Sec-WebSocket-Accept ou sous-protocole)",
-            ));
+            return Err(contract(&format!(
+                "poignée de main WebSocket non conforme : {problem}"
+            )));
         }
         match tokio::time::timeout_at(deadline, resp.upgrade()).await {
             Ok(Ok(up)) => {
@@ -622,8 +613,7 @@ impl JupyterClient {
             .map_err(|e| Fail::After {
                 detail: format!("envoi : {e}"),
             })?;
-        let mut output = String::new();
-        let mut truncated = false;
+        let mut output = Output::default();
         let mut status: Option<ControlStatus> = None;
         let mut idle = false;
         // Fin : `execute_reply` (canal shell) **et** `status: idle` (iopub)
@@ -644,10 +634,7 @@ impl JupyterClient {
             match m.msg_type.as_str() {
                 "stream" => {
                     let t = m.content.get("text").and_then(Value::as_str).unwrap_or("");
-                    if output.len() + t.len() <= MAX_OUTPUT_BYTES {
-                        output.push_str(t);
-                    } else if !truncated {
-                        truncated = true;
+                    if output.push(t, MAX_OUTPUT_BYTES) {
                         tracing::warn!(
                             %request_id,
                             op = "kernel_exec",
@@ -678,7 +665,10 @@ impl JupyterClient {
                 "fermeture de la WebSocket incomplète après la réponse"
             );
         }
-        Ok(ControlReply { output, status })
+        Ok(ControlReply {
+            output: output.text,
+            status,
+        })
     }
 
     /// Exécution de contrôle (port `RuntimeSession::exec_control`).
@@ -792,6 +782,75 @@ impl JupyterClient {
     }
 }
 
+/// Sortie gardée d'un extrait : toujours un **préfixe exact** de la vraie
+/// sortie, rempli jusqu'à la limite puis figé (jamais de trou au milieu).
+#[derive(Default)]
+struct Output {
+    text: String,
+    truncated: bool,
+}
+
+impl Output {
+    /// Ajoute `t` dans la limite de `max` octets ; rend `true` au premier
+    /// dépassement (à journaliser une seule fois).
+    fn push(&mut self, t: &str, max: usize) -> bool {
+        if self.truncated {
+            return false;
+        }
+        if self.text.len() + t.len() <= max {
+            self.text.push_str(t);
+            return false;
+        }
+        self.text
+            .push_str(utf8_prefix(t, max.saturating_sub(self.text.len())));
+        self.truncated = true;
+        true
+    }
+}
+
+/// Plus long préfixe de `s` d'au plus `max` octets, coupé sur une
+/// frontière de caractère UTF-8.
+fn utf8_prefix(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Contrôle de la réponse 101 par le client (RFC 6455 §4.1, points 2 à
+/// 6), avant tout envoi : `Upgrade: websocket` ; `Connection` portant le
+/// jeton `upgrade` (liste séparée par des virgules, casse ignorée, sur
+/// toutes les lignes de l'en-tête) ; `Sec-WebSocket-Accept` exact ; aucun
+/// sous-protocole ni aucune extension, puisque le client n'en demande
+/// aucun (le proxy refuse le sous-protocole, 04 §3.1). Un en-tête présent
+/// mais illisible compte comme présent. Rend le premier écart.
+pub(crate) fn handshake_problem(h: &HeaderMap, key: &str) -> Option<&'static str> {
+    let text = |name| h.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    if !text(UPGRADE).is_some_and(|u| u.trim().eq_ignore_ascii_case("websocket")) {
+        return Some("Upgrade: websocket attendu");
+    }
+    let connection_upgrade = h.get_all(CONNECTION).iter().any(|v| {
+        v.to_str().is_ok_and(|c| {
+            c.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    });
+    if !connection_upgrade {
+        return Some("Connection sans le jeton upgrade");
+    }
+    if text(SEC_WEBSOCKET_ACCEPT) != Some(accept_key(key).as_str()) {
+        return Some("Sec-WebSocket-Accept absent ou faux");
+    }
+    if h.contains_key(SEC_WEBSOCKET_PROTOCOL) {
+        return Some("sous-protocole non demandé");
+    }
+    if h.contains_key(SEC_WEBSOCKET_EXTENSIONS) {
+        return Some("extension non demandée");
+    }
+    None
+}
+
 /// Statut d'`execute_reply` (`content.status`).
 fn reply_status(content: &Value) -> Result<ControlStatus, String> {
     let s = |k: &str| content.get(k).and_then(Value::as_str).map(str::to_owned);
@@ -892,6 +951,140 @@ mod tests {
             feed(vec![0x81, 0x01, 0xFF]).await,
             Err(WsError::Protocol(_))
         ));
+    }
+
+    /// Serveur qui écrit `bytes` en tâche de fond (corps plus grands que
+    /// le tampon du canal), puis reste ouvert.
+    async fn feed_big(bytes: Vec<u8>) -> Result<String, WsError> {
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let writer = tokio::spawn(async move {
+            // Le client s'arrête avant la fin sur une erreur : écriture
+            // interrompue attendue, sans effet sur le test.
+            let _ignored = server.write_all(&bytes).await;
+            // Serveur gardé ouvert (le `pong` du client doit pouvoir
+            // s'écrire) jusqu'à l'arrêt de la tâche.
+            std::future::pending::<()>().await;
+        });
+        let r = WsConn::new(client).recv_text().await;
+        writer.abort();
+        r
+    }
+
+    fn frame(first: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![first];
+        if payload.len() < 126 {
+            out.push(u8::try_from(payload.len()).unwrap());
+        } else if let Ok(n) = u16::try_from(payload.len()) {
+            out.push(126);
+            out.extend_from_slice(&n.to_be_bytes());
+        } else {
+            out.push(127);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// RFC 6455 §5.5 : trame de contrôle sans FIN, ou de plus de 125
+    /// octets → violation (y compris un `ping` qui aurait reçu un `pong`).
+    #[tokio::test]
+    async fn exf_col_007_fragmented_or_long_control_frames_are_refused() {
+        assert!(matches!(
+            feed(vec![0x09, 0x00]).await,
+            Err(WsError::Protocol(_))
+        ));
+        assert!(matches!(
+            feed(frame(0x89, &[0; 126])).await,
+            Err(WsError::Protocol(_))
+        ));
+        assert!(matches!(
+            feed(frame(0x88, &[0; 126])).await,
+            Err(WsError::Protocol(_))
+        ));
+        // Témoin : `ping` de 125 octets puis texte → accepté.
+        let mut ok = frame(0x89, &[0; 125]);
+        ok.extend(frame(0x81, b"x"));
+        assert_eq!(feed_big(ok).await.unwrap(), "x");
+    }
+
+    /// Plafond du message **assemblé** (4 Mio) : deux fragments
+    /// chacun sous le plafond, ensemble au-dessus → violation ; témoin à
+    /// exactement 4 Mio accepté.
+    #[tokio::test]
+    async fn exf_col_007_assembled_message_is_capped() {
+        let half = MAX_MESSAGE_BYTES / 2;
+        let mut over = frame(0x01, &vec![b'a'; half]);
+        over.extend(frame(0x80, &vec![b'a'; half + 1]));
+        assert!(matches!(feed_big(over).await, Err(WsError::Protocol(_))));
+        let mut at = frame(0x01, &vec![b'a'; half]);
+        at.extend(frame(0x80, &vec![b'a'; half]));
+        assert_eq!(feed_big(at).await.unwrap().len(), MAX_MESSAGE_BYTES);
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(*k, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    /// RFC 6455 §4.1 : contrôle de la réponse 101, chaque écart seul.
+    #[test]
+    fn exf_col_007_handshake_response_is_checked() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let acc = accept_key(key);
+        let base = [
+            ("upgrade", "websocket"),
+            ("connection", "keep-alive, Upgrade"),
+            ("sec-websocket-accept", acc.as_str()),
+        ];
+        assert_eq!(handshake_problem(&headers(&base), key), None);
+        // `Connection` sur deux lignes : le jeton est trouvé.
+        let two = headers(&[
+            ("upgrade", "WebSocket"),
+            ("connection", "keep-alive"),
+            ("connection", "upgrade"),
+            ("sec-websocket-accept", acc.as_str()),
+        ]);
+        assert_eq!(handshake_problem(&two, key), None);
+        let mut proto = base.to_vec();
+        proto.push(("sec-websocket-protocol", "v1.kernel.websocket.jupyter.org"));
+        assert_eq!(
+            handshake_problem(&headers(&proto), key),
+            Some("sous-protocole non demandé")
+        );
+        let mut ext = base.to_vec();
+        ext.push(("sec-websocket-extensions", "permessage-deflate"));
+        assert_eq!(
+            handshake_problem(&headers(&ext), key),
+            Some("extension non demandée")
+        );
+        let no_conn = headers(&[base[0], ("connection", "upgraded"), base[2]]);
+        assert!(handshake_problem(&no_conn, key).is_some());
+        let no_up = headers(&[("upgrade", "h2c"), base[1], base[2]]);
+        assert!(handshake_problem(&no_up, key).is_some());
+        let bad_acc = headers(&[base[0], base[1], ("sec-websocket-accept", "x")]);
+        assert!(handshake_problem(&bad_acc, key).is_some());
+    }
+
+    /// Sortie tronquée : préfixe exact **jusqu'à la limite** (coupé sur une
+    /// frontière UTF-8), puis plus rien ; un seul signal de dépassement.
+    #[test]
+    fn exf_col_007_truncated_output_is_the_exact_prefix_up_to_the_limit() {
+        let mut o = Output::default();
+        assert!(!o.push("abcd", 10));
+        assert!(o.push("efghijXY", 10), "premier dépassement signalé");
+        assert_eq!(o.text, "abcdefghij");
+        assert!(!o.push("k", 10), "signalé une seule fois");
+        assert!(!o.push("", 10));
+        assert_eq!(o.text, "abcdefghij");
+        // « é » fait 2 octets : coupé avant, jamais au milieu.
+        let mut u = Output::default();
+        assert!(u.push("abcé", 4));
+        assert_eq!(u.text, "abc");
+        assert!(!u.push("d", 4), "rien après la troncature");
+        assert_eq!(u.text, "abc");
     }
 
     #[test]

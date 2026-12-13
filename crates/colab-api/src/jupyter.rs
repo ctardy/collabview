@@ -181,6 +181,27 @@ fn classify_status(status: u16, body_empty: bool) -> (GatewayError, bool, &'stat
     }
 }
 
+/// Code d'erreur journalisé (`error_code`) d'une [`GatewayError`] : les
+/// mêmes codes que le classement des tentatives et que `collabview-app`
+/// (`ErrorCode`). `InvalidPath` n'a pas de code propre (refus local avant
+/// tout appel) : `None`, jamais un code inventé.
+fn error_code(e: &GatewayError) -> Option<&'static str> {
+    Some(match e {
+        GatewayError::FileNotFound => "RUNTIME_FILE_NOT_FOUND",
+        GatewayError::ProxyTokenRejected => "RUNTIME_PROXY_TOKEN_REJECTED",
+        GatewayError::Timeout => "TIMEOUT",
+        GatewayError::Unreachable { .. } => "RUNTIME_UNREACHABLE",
+        GatewayError::RangeNotSatisfiable => "RUNTIME_RANGE_NOT_SATISFIABLE",
+        GatewayError::Rejected { .. } => "RUNTIME_REJECTED",
+        GatewayError::ContractViolation { .. } => "RUNTIME_CONTRACT_VIOLATION",
+        GatewayError::OutcomeUnknown => "RUNTIME_EXEC_OUTCOME_UNKNOWN",
+        GatewayError::KernelNotFound => "RUNTIME_KERNEL_NOT_FOUND",
+        GatewayError::LocalTransfer { .. } => "TRANSFER_LOCAL_IO",
+        GatewayError::NotImplemented { .. } => "RUNTIME_OP_NOT_IMPLEMENTED",
+        GatewayError::InvalidPath { .. } => return None,
+    })
+}
+
 /// Classement d'une tentative (04 §4).
 fn judge<T>(
     outcome: Result<Reply, Transport>,
@@ -484,6 +505,7 @@ impl JupyterClient {
                     chunks = count,
                     sent_bytes = sent,
                     total_bytes = total,
+                    error_code = error_code(&e),
                     error = %e,
                     "envoi par morceaux interrompu : il faut le recommencer au morceau 1 (EXF-COL-014)"
                 );

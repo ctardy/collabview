@@ -197,7 +197,8 @@ async fn exf_col_014_cut_at_chunk_2_restarts_the_whole_upload() {
         logs.entries()
             .iter()
             .any(|l| l.level == tracing::Level::WARN
-                && l.message.contains("recommencer au morceau 1")),
+                && l.message.contains("recommencer au morceau 1")
+                && l.field("error_code") == Some("RUNTIME_UNREACHABLE")),
         "{}",
         logs.text()
     );
