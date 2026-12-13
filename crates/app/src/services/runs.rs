@@ -171,6 +171,18 @@ pub fn batch_of(run: &RunId, slice: &OutputSlice, finished: bool) -> (OutputBatc
     (batch, d.replaced_invalid)
 }
 
+/// Position au-delà de la fin de la sortie (décision du lot D, 08 §4) :
+/// `INVALID_INPUT`, jamais une page vide qui attendrait une sortie future.
+fn beyond_end(from_offset: u64, end: u64, cid: &str) -> Result<(), AppError> {
+    if from_offset > end {
+        return Err(invalid(
+            cid,
+            &format!("from_offset : au-delà de la fin de la sortie ({end})"),
+        ));
+    }
+    Ok(())
+}
+
 /// Octets disponibles après `next` (le trou ne compte pas).
 fn backlog(slice: &OutputSlice, next: u64) -> u64 {
     let st = slice.state;
@@ -352,6 +364,7 @@ impl AppServices {
             .output_slice(&id, input.from_offset, input.max_bytes)
             .await
             .map_err(|e| store_error(&e, cid))?;
+        beyond_end(input.from_offset, slice.state.end, cid)?;
         let (batch, _) = batch_of(&id, &slice, run.state.is_final());
         tracing::debug!(
             request_id = cid,
@@ -442,7 +455,12 @@ impl AppServices {
         RunRepo::get(&*store, &id)
             .await
             .map_err(|e| store_error(&e, cid))?;
+        let state = store
+            .output_state(&id)
+            .await
+            .map_err(|e| store_error(&e, cid))?;
         drop(store);
+        beyond_end(from_offset, state.end, cid)?;
         let source: std::sync::Weak<dyn BatchSource> = self.me.clone();
         let sub = self
             .outputs
@@ -453,19 +471,24 @@ impl AppServices {
         })
     }
 
-    /// `run_output_unsubscribe { subscription_id }` (EXF-IPC-006) : plus
-    /// aucun lot n'est émis après le retour.
+    /// `run_output_unsubscribe { subscription_id }` (EXF-IPC-006) depuis la
+    /// fenêtre `window` : plus aucun lot n'est émis après le retour.
     ///
     /// # Errors
     /// `INVALID_INPUT` (identifiant illisible), `NOT_FOUND` (abonnement
-    /// inconnu ou déjà fermé).
-    pub fn run_output_unsubscribe(&self, raw: &str, cid: &str) -> Result<(), AppError> {
+    /// inconnu, déjà fermé, ou d'une autre fenêtre : rien n'est fermé).
+    pub fn run_output_unsubscribe(
+        &self,
+        raw: &str,
+        window: &str,
+        cid: &str,
+    ) -> Result<(), AppError> {
         let id = raw
             .parse::<u64>()
             .map_err(|_| invalid(cid, "subscription_id : identifiant illisible"))?;
         if self
             .outputs
-            .unsubscribe(id, "désabonnement")
+            .unsubscribe_from(id, window, "désabonnement")
             .map_err(|e| poisoned(&e, cid))?
         {
             Ok(())

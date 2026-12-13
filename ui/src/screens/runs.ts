@@ -54,6 +54,9 @@ const STATES: readonly RunStateView[] = [
   "interrupted",
 ];
 
+/** États finals (03 §3.3) : la sortie n'avance plus. */
+const FINAL_STATES: ReadonlySet<RunStateView> = new Set<RunStateView>(["succeeded", "failed", "cancelled", "interrupted"]);
+
 const STATE_TONE: Readonly<Record<RunStateView, Tone>> = {
   pending: "info",
   uploading: "info",
@@ -240,13 +243,25 @@ function runDetail(ctx: Ctx, d: Disposer, root: HTMLElement, runId: string): voi
     if (s === null) return;
     hitList.replaceChildren(
       ...s.hits.map((h, i) => {
-        const b = el("button", { className: "search__hit", text: h.line, attrs: { type: "button", "data-offset": String(h.offset) } });
+        const b = el("button", {
+          className: "search__hit",
+          text: h.line,
+          attrs: { type: "button", "data-offset": String(h.offset), "data-index": String(i) },
+        });
         if (i === s.at) b.setAttribute("aria-current", "true");
-        d.listen(b, "click", () => run(goTo(i)));
         return el("li", {}, [b]);
       }),
     );
   };
+  // Un seul écouteur délégué pour toutes les occurrences : rien ne
+  // s'accumule quand la liste est redessinée à chaque saut.
+  d.listen(hitList, "click", (e: Event) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    const b = target.closest<HTMLElement>(".search__hit");
+    const i = Number(b?.dataset["index"]);
+    if (b !== null && Number.isInteger(i)) run(goTo(i));
+  });
   const goTo = async (i: number): Promise<void> => {
     const s = search;
     if (s === null) return;
@@ -294,14 +309,21 @@ function runDetail(ctx: Ctx, d: Disposer, root: HTMLElement, runId: string): voi
   };
   const step = async (delta: 1 | -1): Promise<void> => {
     const s = search;
-    if (s === null || s.query !== input.value || s.caseSensitive !== caseBox.checked) {
+    // Requête changée, ou précédente recherche en échec ou sans résultat :
+    // nouvelle recherche (la sortie a pu avancer depuis).
+    if (s === null || s.query !== input.value || s.caseSensitive !== caseBox.checked || s.hits.length === 0) {
       await start();
       return;
     }
-    if (s.hits.length === 0) return;
     let i = s.at + delta;
-    if (i >= s.hits.length && s.next !== null) {
-      if (!(await fetchHits(s.next))) return;
+    if (i >= s.hits.length) {
+      // Page suivante ; en fin de liste sur un run actif, nouvelle
+      // recherche après la dernière occurrence (la sortie a pu avancer).
+      // Rien de nouveau : retour à la première occurrence.
+      const state = ctx.store.get().run.data?.run.state;
+      const lastHit = s.hits[s.hits.length - 1];
+      const cursor = s.next ?? (state !== undefined && !FINAL_STATES.has(state) && lastHit !== undefined ? String(lastHit.offset + 1) : null);
+      if (cursor !== null && !(await fetchHits(cursor))) return;
     }
     if (i >= s.hits.length) i = 0;
     if (i < 0) i = s.hits.length - 1;

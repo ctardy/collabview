@@ -914,17 +914,19 @@ pub async fn run_output_subscribe<R: Runtime>(
 
 /// `run_output_unsubscribe { subscription_id }` (EXF-IPC-006).
 #[tauri::command]
-pub async fn run_output_unsubscribe(
+pub async fn run_output_unsubscribe<R: Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, AppState>,
     request: Request<'_>,
 ) -> Result<(), AppError> {
     let call = Call::begin("run_output_unsubscribe");
+    let window = webview.window().label().to_owned();
     let result = call
         .input::<RunOutputUnsubscribeInput>(request.body())
         .and_then(|i| {
             state
                 .services
-                .run_output_unsubscribe(&i.subscription_id, call.request_id())
+                .run_output_unsubscribe(&i.subscription_id, &window, call.request_id())
         });
     call.finish(result)
 }

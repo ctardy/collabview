@@ -14,8 +14,13 @@
 //!   lot en attente), il **fusionne** : lot d'au plus [`FUSED_BYTES`]
 //!   (1 Mio), marqué `accelerated` (« sortie accélérée ») ; s'il reste plus
 //!   loin que la sortie conservée, le `gap` le fait sauter au premier octet
-//!   gardé : il ne bloque jamais l'écrivain.
-//! - **Fermeture** (EXF-IPC-006) : `run_output_unsubscribe`, envoi en échec
+//!   gardé : il ne bloque jamais l'écrivain. Rien de nouveau (fin de la
+//!   sortie, ou séquence UTF-8 incomplète en fin de sortie) : il attend le
+//!   signal de la prochaine écriture au lieu de relire la base ; le passage
+//!   d'un run à un état final doit donc aussi le signaler (lot B) pour que
+//!   la séquence incomplète finale soit rendue en U+FFFD.
+//! - **Fermeture** (EXF-IPC-006) : `run_output_unsubscribe` (depuis la
+//!   fenêtre de l'abonnement seulement), envoi en échec
 //!   (fenêtre fermée : le canal ne livre plus) ou fermeture de la fenêtre
 //!   (`WindowEvent::Destroyed`, [`OutputHub::release_window`]) libèrent
 //!   l'abonnement et arrêtent sa tâche.
@@ -85,15 +90,16 @@ struct Subscription {
 struct HubState {
     subs: BTreeMap<u64, Subscription>,
     signals: BTreeMap<String, watch::Sender<u64>>,
+    /// Runs suivis dont une séquence UTF-8 invalide a déjà été signalée en
+    /// `WARN` (une fois par abonnement au run, EXF-RUN-004) : vidé au
+    /// départ du dernier abonné, donc borné par les abonnements ouverts.
+    warned: BTreeSet<String>,
 }
 
 /// Registre des abonnements à la sortie des runs.
 pub struct OutputHub {
     state: Mutex<HubState>,
     next_id: AtomicU64,
-    /// Runs dont une séquence UTF-8 invalide a déjà été signalée en `WARN`
-    /// (une fois par run, EXF-RUN-004).
-    warned: Mutex<BTreeSet<String>>,
 }
 
 impl Default for OutputHub {
@@ -109,7 +115,6 @@ impl OutputHub {
         Self {
             state: Mutex::new(HubState::default()),
             next_id: AtomicU64::new(1),
-            warned: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -137,12 +142,18 @@ impl OutputHub {
         self.lock().map_or(0, |s| s.subs.len())
     }
 
-    /// `true` la première fois qu'un run signale une séquence invalide.
+    /// `true` la première fois qu'un run suivi signale une séquence
+    /// invalide. Run sans abonné (lecture encore en vol après le départ du
+    /// dernier) : `true`, sans rien garder. Registre empoisonné : `true`
+    /// (mieux vaut un `WARN` de trop qu'un défaut tu).
     pub fn first_invalid_utf8(&self, run: &str) -> bool {
-        self.warned
-            .lock()
-            .map(|mut w| w.insert(run.to_owned()))
-            .unwrap_or(false)
+        let Ok(mut st) = self.lock() else {
+            return true;
+        };
+        if !st.signals.contains_key(run) {
+            return true;
+        }
+        st.warned.insert(run.to_owned())
     }
 
     /// Ouvre un abonnement et démarre son émetteur.
@@ -206,7 +217,42 @@ impl OutputHub {
     /// # Errors
     /// Registre empoisonné.
     pub fn unsubscribe(&self, id: u64, why: &'static str) -> Result<bool, String> {
+        self.close_where(id, None, why)
+    }
+
+    /// Ferme un abonnement **de la fenêtre `window`** (EXF-IPC-006 : une
+    /// fenêtre ne ferme jamais l'abonnement d'une autre) ; `false` s'il
+    /// n'existe pas ou appartient à une autre fenêtre, et rien n'est fermé.
+    ///
+    /// # Errors
+    /// Registre empoisonné.
+    pub fn unsubscribe_from(
+        &self,
+        id: u64,
+        window: &str,
+        why: &'static str,
+    ) -> Result<bool, String> {
+        self.close_where(id, Some(window), why)
+    }
+
+    fn close_where(
+        &self,
+        id: u64,
+        window: Option<&str>,
+        why: &'static str,
+    ) -> Result<bool, String> {
         let mut st = self.lock()?;
+        if let Some(w) = window
+            && st.subs.get(&id).is_some_and(|s| s.window != w)
+        {
+            tracing::warn!(
+                op = "run_output_unsubscribe",
+                subscription_id = id,
+                window = w,
+                "abonnement d'une autre fenêtre : rien n'est fermé"
+            );
+            return Ok(false);
+        }
         let Some(sub) = st.subs.remove(&id) else {
             return Ok(false);
         };
@@ -216,9 +262,11 @@ impl OutputHub {
             Ok(mut o) => *o = false,
             Err(p) => *p.into_inner() = false,
         }
-        // Plus aucun abonné à ce run : son signal est retiré.
+        // Plus aucun abonné à ce run : son signal et sa trace `WARN` sont
+        // retirés.
         if !st.subs.values().any(|s| s.run == sub.run) {
             st.signals.remove(&sub.run);
+            st.warned.remove(&sub.run);
         }
         tracing::info!(
             op = "run_output_unsubscribe",
@@ -320,6 +368,9 @@ async fn pump(
         };
         let fresh = read.batch.next_offset > read.batch.offset || !read.batch.lines.is_empty();
         let gap_moved = read.batch.gap != sent_gap;
+        // Rien n'a avancé (séquence incomplète en fin de sortie) : relire
+        // ne changerait rien avant la prochaine écriture.
+        let stalled = read.batch.next_offset == next && !fresh && !gap_moved;
         if fresh || gap_moved || first {
             let mut batch = read.batch;
             batch.accelerated = budget > BATCH_BYTES;
@@ -354,7 +405,7 @@ async fn pump(
             () = cancel.cancelled() => return,
             () = pause => {}
         }
-        if read.backlog == 0 {
+        if read.backlog == 0 || stalled {
             tokio::select! {
                 () = cancel.cancelled() => return,
                 changed = signal.changed() => {
@@ -378,5 +429,115 @@ fn close(hub: &Weak<OutputHub>, id: u64, why: &'static str) {
             detail = e,
             "abonnement non libéré"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    const RUN: &str = "01kc0000000000000000000003";
+
+    /// Source simulée : sortie arrêtée sur `pending` octets qui ne forment
+    /// pas encore un caractère (séquence UTF-8 incomplète) ; compte les
+    /// lectures.
+    struct Stalled {
+        reads: AtomicUsize,
+        pending: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl BatchSource for Stalled {
+        async fn read(&self, run: &RunId, from: u64, _: u64) -> Result<SourceRead, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(SourceRead {
+                batch: OutputBatch {
+                    run_id: run.as_str().to_owned(),
+                    offset: from,
+                    next_offset: from,
+                    lines: Vec::new(),
+                    gap: None,
+                    accelerated: false,
+                    end: from + self.pending,
+                },
+                backlog: self.pending,
+            })
+        }
+    }
+
+    struct Quiet;
+
+    impl OutputSink for Quiet {
+        fn send(&self, _: &OutputBatch) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn setup(pending: u64) -> (Arc<OutputHub>, Arc<Stalled>, Weak<dyn BatchSource>) {
+        let src = Arc::new(Stalled {
+            reads: AtomicUsize::new(0),
+            pending,
+        });
+        let weak = Arc::downgrade(&src);
+        let weak: Weak<dyn BatchSource> = weak;
+        (Arc::new(OutputHub::new()), src, weak)
+    }
+
+    fn run() -> RunId {
+        RunId::parse(RUN).unwrap()
+    }
+
+    /// Le signal d'un run n'est retiré qu'au départ de son dernier abonné.
+    #[tokio::test]
+    async fn partial_ipc_006_signal_is_removed_with_the_last_subscriber() {
+        let (hub, _src, weak) = setup(0);
+        let a = hub
+            .subscribe(run(), 0, "main", Arc::new(Quiet), weak.clone())
+            .unwrap();
+        let b = hub
+            .subscribe(run(), 0, "main", Arc::new(Quiet), weak)
+            .unwrap();
+        assert!(hub.unsubscribe(a, "test").unwrap());
+        assert_eq!(hub.lock().unwrap().signals.len(), 1);
+        assert!(hub.unsubscribe(b, "test").unwrap());
+        assert!(hub.lock().unwrap().signals.is_empty());
+    }
+
+    /// Le registre des runs déjà signalés en `WARN` ne grandit pas sans
+    /// fin : vidé au départ du dernier abonné, jamais rempli sans abonné.
+    #[tokio::test]
+    async fn partial_run_004_invalid_utf8_registry_is_released_with_the_last_subscriber() {
+        let (hub, _src, weak) = setup(0);
+        let a = hub
+            .subscribe(run(), 0, "main", Arc::new(Quiet), weak)
+            .unwrap();
+        assert!(hub.first_invalid_utf8(RUN));
+        assert!(!hub.first_invalid_utf8(RUN));
+        assert!(hub.unsubscribe(a, "test").unwrap());
+        assert!(hub.lock().unwrap().warned.is_empty());
+        // Sans abonné (lecture en vol après le départ) : signalé, rien gardé.
+        assert!(hub.first_invalid_utf8(RUN));
+        assert!(hub.lock().unwrap().warned.is_empty());
+    }
+
+    /// Séquence incomplète en fin de sortie : l'émetteur ne relit pas la
+    /// base toutes les 100 ms ; il attend un nouveau signal d'écriture.
+    #[tokio::test]
+    async fn partial_perf_005_incomplete_tail_waits_for_a_write_signal() {
+        let (hub, src, weak) = setup(2);
+        let id = hub
+            .subscribe(run(), 0, "main", Arc::new(Quiet), weak)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let idle = src.reads.load(Ordering::SeqCst);
+        assert!(idle <= 2, "{idle} lectures sans nouvelle écriture");
+        hub.notify(&run()).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(src.reads.load(Ordering::SeqCst) > idle, "signal ignoré");
+        assert!(hub.unsubscribe(id, "test").unwrap());
     }
 }

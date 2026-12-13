@@ -37,13 +37,13 @@ use collabview_core::guard::{GuardEvent, GuardEventKind};
 use collabview_core::ports::Clock;
 use collabview_core::repo::{
     GuardEventRepo, NewProject, NewProjectFile, NewPrompt, NewRun, Project, ProjectPatch,
-    ProjectRepo, Prompt, PromptKind, PromptRepo, RunId, RunKind, RunRepo, RuntimeRecord,
-    RuntimeRepo,
+    ProjectRepo, Prompt, PromptKind, PromptRepo, RunId, RunKind, RunRepo, RunTransition,
+    RuntimeRecord, RuntimeRepo,
 };
 use collabview_core::runtime::Origin;
-use collabview_core::state::RuntimeState;
+use collabview_core::state::{RunState, RuntimeState};
 use collabview_engine::config;
-use collabview_store::Storage;
+use collabview_store::{OutputCap, Storage};
 use collabview_testkit::clock::SimClock;
 use collabview_testkit::fake::test_epoch;
 use serde_json::{Value, json};
@@ -328,9 +328,13 @@ fn start(seed: &Seed, params: Value, file_ids: &[&str]) -> RunStartInput {
 }
 
 // ------------------------------------------------------------ EXF-IPC-006
+//
+// Preuve partielle (`partial_ipc_006_*`) : la libération est appelée
+// directement ; le branchement sur `WindowEvent::Destroyed` (`lib.rs`)
+// n'est pas exercé sans webview (e2e).
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_ipc_006_unsubscribe_stops_batches_and_closed_window_releases() {
+async fn partial_ipc_006_unsubscribe_stops_batches_and_closed_window_releases() {
     let w = World::new();
     let store = w.open_store().await;
     let s = w.seed(&store, "{}", "print(1)").await;
@@ -350,7 +354,7 @@ async fn exf_ipc_006_unsubscribe_stops_batches_and_closed_window_releases() {
     until("premier lot", || sink.text().contains("bonjour")).await;
 
     // Désabonnement : plus aucun lot, même si la sortie avance.
-    svc.run_output_unsubscribe(&sub.subscription_id, "r")
+    svc.run_output_unsubscribe(&sub.subscription_id, "main", "r")
         .unwrap();
     assert_eq!(svc.output_subscriptions(), 0);
     let before = sink.len();
@@ -361,7 +365,7 @@ async fn exf_ipc_006_unsubscribe_stops_batches_and_closed_window_releases() {
     assert_eq!(sink.len(), before, "lot émis après désabonnement");
     // Second désabonnement : abonnement inconnu.
     assert_eq!(
-        svc.run_output_unsubscribe(&sub.subscription_id, "r")
+        svc.run_output_unsubscribe(&sub.subscription_id, "main", "r")
             .unwrap_err()
             .code,
         ErrorCode::NotFound
@@ -389,7 +393,7 @@ async fn exf_ipc_006_unsubscribe_stops_batches_and_closed_window_releases() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_ipc_006_send_failure_releases_the_subscription() {
+async fn partial_ipc_006_send_failure_releases_the_subscription() {
     let w = World::new();
     let store = w.open_store().await;
     let s = w.seed(&store, "{}", "print(1)").await;
@@ -416,7 +420,7 @@ async fn exf_ipc_006_send_failure_releases_the_subscription() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_ipc_006_unknown_run_is_refused() {
+async fn partial_ipc_006_unknown_run_is_refused() {
     let w = World::new();
     let app = w.launch();
     let e = app
@@ -432,10 +436,153 @@ async fn exf_ipc_006_unknown_run_is_refused() {
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
     assert_eq!(
-        app.svc.run_output_unsubscribe("abc", "r").unwrap_err().code,
+        app.svc
+            .run_output_unsubscribe("abc", "main", "r")
+            .unwrap_err()
+            .code,
         ErrorCode::InvalidInput
     );
     assert_eq!(app.svc.output_subscriptions(), 0);
+}
+
+/// Un abonnement ne se ferme que depuis sa fenêtre : une autre fenêtre
+/// reçoit `NOT_FOUND`, et rien n'est fermé.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_ipc_006_unsubscribe_from_another_window_is_not_found_and_closes_nothing() {
+    let w = World::new();
+    let store = w.open_store().await;
+    let s = w.seed(&store, "{}", "print(1)").await;
+    World::close(store).await;
+    let app = w.launch();
+    let sink = Arc::new(Sink::default());
+    let sub = app
+        .svc
+        .run_output_subscribe(s.run.as_str(), 0, "main", sink.clone(), "r")
+        .await
+        .unwrap();
+    let e = app
+        .svc
+        .run_output_unsubscribe(&sub.subscription_id, "autre", "r")
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert_eq!(app.svc.output_subscriptions(), 1);
+    app.svc
+        .record_output(&s.run, 0, b"encore\n".to_vec(), "r")
+        .await
+        .unwrap();
+    until("lots toujours émis", || sink.text().contains("encore")).await;
+    app.svc
+        .run_output_unsubscribe(&sub.subscription_id, "main", "r")
+        .unwrap();
+    assert_eq!(app.svc.output_subscriptions(), 0);
+}
+
+/// Décision du lot D : une position au-delà de la fin de la sortie est
+/// refusée (`INVALID_INPUT`), à l'abonnement comme à la lecture d'une
+/// page ; la fin elle-même est admise (suite en direct).
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_run_014_offset_beyond_the_end_is_invalid_input() {
+    let w = World::new();
+    let store = w.open_store().await;
+    let s = w.seed(&store, "{}", "print(1)").await;
+    World::close(store).await;
+    let app = w.launch();
+    app.svc
+        .record_output(&s.run, 0, b"abc\n".to_vec(), "r")
+        .await
+        .unwrap();
+    let page = |from_offset| RunOutputPageInput {
+        run_id: s.run.as_str().to_owned(),
+        from_offset,
+        max_bytes: 1024,
+    };
+    assert_eq!(
+        app.svc
+            .run_output_page(&page(5), "r")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+    let at_end = app.svc.run_output_page(&page(4), "r").await.unwrap();
+    assert!(at_end.lines.is_empty());
+    let e = app
+        .svc
+        .run_output_subscribe(s.run.as_str(), 5, "main", Arc::new(Sink::default()), "r")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidInput);
+    assert_eq!(app.svc.output_subscriptions(), 0);
+    app.svc
+        .run_output_subscribe(s.run.as_str(), 4, "main", Arc::new(Sink::default()), "r")
+        .await
+        .unwrap();
+    assert_eq!(app.svc.output_subscriptions(), 1);
+}
+
+/// Fin d'un run terminé : la séquence UTF-8 incomplète finale est
+/// remplacée par U+FFFD (segment fermé) ; sur un run actif, elle est
+/// reportée (EXF-RUN-004, 07 §4.2 n° 5).
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_run_004_finished_run_ending_with_a_cut_sequence_shows_the_replacement() {
+    let w = World::new();
+    let store = w.open_store().await;
+    let s = w.seed(&store, "{}", "print(1)").await;
+    let cap = OutputCap::from_mib(10).unwrap();
+    store
+        .append_output_capped(&s.run, 0, b"ab\xc3".to_vec(), cap)
+        .await
+        .unwrap();
+    let active = RunRepo::create(
+        &store,
+        NewRun {
+            project_id: s.project.id.clone(),
+            prompt_id: s.code.id.clone(),
+            prompt_version: 1,
+            runtime_id: s.runtime.clone(),
+            kind: RunKind::Main,
+            executor: None,
+            params_json: "{}".to_owned(),
+            inputs: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    store
+        .append_output_capped(&active, 0, b"ab\xc3".to_vec(), cap)
+        .await
+        .unwrap();
+    RunRepo::transition(
+        &store,
+        &s.run,
+        RunTransition {
+            from: RunState::Pending,
+            to: RunState::Cancelled,
+            failure_reason: None,
+            exit_code: None,
+            started_at: None,
+            ended_at: Some(w.clock.now()),
+            estimated_cu: None,
+        },
+    )
+    .await
+    .unwrap();
+    World::close(store).await;
+    let app = w.launch();
+    let read = |run: &RunId| RunOutputPageInput {
+        run_id: run.as_str().to_owned(),
+        from_offset: 0,
+        max_bytes: 1024,
+    };
+    let done = app.svc.run_output_page(&read(&s.run), "r").await.unwrap();
+    let texts: Vec<_> = done.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["ab\u{fffd}"]);
+    assert_eq!(done.next_offset, 3);
+    let open = app.svc.run_output_page(&read(&active), "r").await.unwrap();
+    let texts: Vec<_> = open.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["ab"]);
+    assert_eq!(open.next_offset, 2);
 }
 
 // ------------------------------------------------------------ ENF-PERF-005

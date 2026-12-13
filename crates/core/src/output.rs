@@ -288,24 +288,35 @@ pub fn search_excerpt(line: &str, query: &str, case_sensitive: bool) -> String {
     if chars.len() <= EXCERPT_MAX_CHARS {
         return line.to_owned();
     }
-    let fold = |s: &str| -> Vec<char> {
+    // Texte replié (minuscules) et, pour chaque caractère replié, l'indice
+    // du caractère d'origine : le passage en minuscules peut changer la
+    // longueur (« İ » → deux caractères), la position est donc ramenée au
+    // texte d'origine par cette table, jamais par l'indice replié.
+    let mut hay: Vec<char> = Vec::with_capacity(chars.len());
+    let mut origin: Vec<usize> = Vec::with_capacity(chars.len());
+    for (i, c) in chars.iter().enumerate() {
         if case_sensitive {
-            s.chars().collect()
+            hay.push(*c);
+            origin.push(i);
         } else {
-            s.chars().flat_map(char::to_lowercase).collect()
+            for l in c.to_lowercase() {
+                hay.push(l);
+                origin.push(i);
+            }
         }
+    }
+    let needle: Vec<char> = if case_sensitive {
+        query.chars().collect()
+    } else {
+        query.chars().flat_map(char::to_lowercase).collect()
     };
-    let hay = fold(line);
-    let needle = fold(query);
-    // Position du premier caractère trouvé, ramenée au texte d'origine
-    // (le passage en minuscules peut changer la longueur : bornée).
     let at = if needle.is_empty() || needle.len() > hay.len() {
         0
     } else {
         hay.windows(needle.len())
             .position(|w| w == needle.as_slice())
+            .and_then(|p| origin.get(p).copied())
             .unwrap_or(0)
-            .min(chars.len().saturating_sub(1))
     };
     let before = (EXCERPT_MAX_CHARS - needle.len().min(EXCERPT_MAX_CHARS)) / 2;
     let start = at

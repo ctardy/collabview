@@ -45,6 +45,13 @@ fn partial_run_004_osc_and_two_byte_escapes_are_removed() {
 }
 
 #[test]
+fn partial_run_004_dcs_strings_are_removed() {
+    // Chaîne DCS (`ESC P` … ST) : image sixel, retirée en entier.
+    let d = decode_output(0, b"a\x1bPq#0;2;0;0;0\x1b\\b\n", true);
+    assert_eq!(texts(&d.lines), vec![(0, "ab", true)]);
+}
+
+#[test]
 fn partial_run_004_incomplete_utf8_at_the_end_is_deferred_never_replaced() {
     // « é » = C3 A9 coupé entre deux morceaux.
     let d = decode_output(10, b"caf\xc3", false);

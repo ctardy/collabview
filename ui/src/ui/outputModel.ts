@@ -45,14 +45,33 @@ export class OutputModel {
     this.trim();
   }
 
+  /**
+   * Ajoute un morceau de ligne : il complète la dernière ligne ouverte
+   * jusqu'à `ROW_CHARS_MAX`, puis le reste est découpé en lignes d'au plus
+   * `ROW_CHARS_MAX` caractères (Rust envoie des morceaux jusqu'à 16 Kio).
+   * Une coupe ne sépare jamais une paire de substitution ; la position
+   * d'une ligne coupée avance de la taille UTF-8 du texte qui la précède.
+   */
   private add(offset: number, text: string, complete: boolean): void {
+    let rest = text;
+    let at = offset;
     const last = this.rows[this.rows.length - 1];
-    if (last !== undefined && last.gap === null && !last.complete && last.text.length + text.length <= ROW_CHARS_MAX) {
-      last.text += text;
-      last.complete = complete;
-      return;
+    if (last !== undefined && last.gap === null && !last.complete) {
+      const head = cut(rest, ROW_CHARS_MAX - last.text.length);
+      last.text += head;
+      rest = rest.slice(head.length);
+      at += utf8Length(head);
+      if (rest.length === 0) {
+        last.complete = complete;
+        return;
+      }
     }
-    this.rows.push({ offset, text, complete, gap: null });
+    do {
+      const piece = cut(rest, ROW_CHARS_MAX);
+      rest = rest.slice(piece.length);
+      this.rows.push({ offset: at, text: piece, complete: rest.length === 0 ? complete : false, gap: null });
+      at += utf8Length(piece);
+    } while (rest.length > 0);
   }
 
   /** Trou nouveau ou déplacé : ses lignes disparaissent, un seul marqueur. */
@@ -84,4 +103,21 @@ export class OutputModel {
     }
     return -1;
   }
+}
+
+/** Début de `s` d'au plus `max` unités, sans couper une paire de
+ * substitution (au moins un caractère si `max` ≥ 2). */
+function cut(s: string, max: number): string {
+  if (max <= 0) return "";
+  if (s.length <= max) return s;
+  const code = s.charCodeAt(max - 1);
+  const end = code >= 0xd800 && code <= 0xdbff ? max - 1 : max;
+  return s.slice(0, end);
+}
+
+const encoder = new TextEncoder();
+
+/** Taille UTF-8 de `s`, en octets. */
+function utf8Length(s: string): number {
+  return encoder.encode(s).length;
 }

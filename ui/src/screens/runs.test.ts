@@ -99,7 +99,7 @@ function screen(f: FakeCtx, which: (ctx: Ctx) => Component<RouteProps>, segments
 const rows = (host: HTMLElement): HTMLElement[] => [...host.querySelectorAll<HTMLElement>(".out-row")];
 
 describe("Sortie d'un run", () => {
-  test("exf_ui_006_fifty_thousand_lines_keep_at_most_2000_rows_in_the_dom_and_scrolling_up_stops_following", async () => {
+  test("partial_ui_006_fifty_thousand_lines_keep_at_most_2000_rows_in_the_dom_and_scrolling_up_stops_following", async () => {
     const f = fakeCtx(runHandlers, "fr", NOW);
     const { host } = screen(f, runsScreen, ["runs", RID]);
     await settle();
@@ -201,7 +201,7 @@ describe("Sortie d'un run", () => {
 });
 
 describe("Recherche dans la sortie", () => {
-  test("exf_ui_009_fifty_thousand_lines_word_on_line_ten_is_found_and_shown", async () => {
+  test("partial_ui_009_fifty_thousand_lines_word_on_line_ten_is_found_and_shown", async () => {
     const needle = (i: number): string => (i === 9 ? "ligne avec AIGUILLE" : `ligne ${i}`);
     const f = fakeCtx(
       {
@@ -273,6 +273,50 @@ describe("Recherche dans la sortie", () => {
     key("Enter", true);
     await settle();
     expect(host.querySelector(".out-row--hit")?.textContent).toBe("@32");
+  });
+
+  test("partial_ui_009_end_of_hits_on_an_active_run_searches_again_after_the_last_hit", async () => {
+    const cursors: (string | null)[] = [];
+    const setup = (state: RunView["state"]): FakeCtx =>
+      fakeCtx(
+        {
+          ...runHandlers,
+          run_get: () => ({ ...runDetail(), run: run({ state }) }),
+          run_output_search: (i) => {
+            cursors.push(i.cursor);
+            return i.cursor === null
+              ? { hits: [{ offset: 0, line: "a x" }], next_cursor: null }
+              : { hits: [{ offset: 64, line: "c x" }], next_cursor: null };
+          },
+          run_output_page: (i) => batch([{ offset: i.from_offset, text: `@${i.from_offset}`, complete: true }]),
+        },
+        "fr",
+        NOW,
+      );
+    const enter = async (host: HTMLElement): Promise<void> => {
+      const input = host.querySelector<HTMLInputElement>("#run-search")!;
+      input.value = "x";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await settle();
+    };
+    // Run actif : la sortie a pu avancer, la recherche repart après la
+    // dernière occurrence au lieu de revenir à la première.
+    const active = screen(setup("running"), runsScreen, ["runs", RID]);
+    await settle();
+    await enter(active.host);
+    expect(active.host.querySelector(".out-row--hit")?.textContent).toBe("@0");
+    await enter(active.host);
+    expect(cursors).toEqual([null, "1"]);
+    expect(active.host.querySelector(".out-row--hit")?.textContent).toBe("@64");
+    active.release();
+    // Run terminé : rien de nouveau possible, retour à la première.
+    cursors.length = 0;
+    const done = screen(setup("succeeded"), runsScreen, ["runs", RID]);
+    await settle();
+    await enter(done.host);
+    await enter(done.host);
+    expect(cursors).toEqual([null]);
+    expect(done.host.querySelector(".out-row--hit")?.textContent).toBe("@0");
   });
 
   test("partial_ui_009_a_stale_search_answer_never_replaces_a_newer_one", async () => {
