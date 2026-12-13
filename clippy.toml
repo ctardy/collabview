@@ -3,3 +3,11 @@
 # échouer un test sur une erreur inattendue : ils ne masquent rien.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+
+# ENF-PRIV-004 (revue du lot C, 2026-12-13) : une entrée de run ne part
+# sur le runtime que sous un `UploadPermit` consommé. Seule exception :
+# `collabview_engine::privacy::upload_with_permit` (`#[allow]` commenté).
+# Les tests qui relaient le port (faux runtimes) l'autorisent localement.
+disallowed-methods = [
+    { path = "collabview_core::ports::RuntimeSession::upload", reason = "envoi sous permis : privacy::upload_with_permit (ENF-PRIV-004)" },
+]

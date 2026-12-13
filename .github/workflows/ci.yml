@@ -89,7 +89,7 @@ jobs:
         run: |
           cargo clippy --locked -p collabview-app --all-targets --features test-fakes -- -D warnings
           cargo test --locked -p collabview-app --features test-fakes --lib
-          cargo test --locked -p collabview-app --features test-fakes --test pilot_app --test services --test data
+          cargo test --locked -p collabview-app --features test-fakes --test pilot_app --test services --test data --test artifacts
       - name: Types TS générés à jour (EXF-IPC-003)
         shell: bash
         run: |

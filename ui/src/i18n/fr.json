@@ -509,6 +509,7 @@
   "error.RUNTIMES_ACTIVE": "{count} runtime(s) créé(s) par l'application sont encore actifs : arrêtez-les avant de supprimer les données.",
   "error.DATA_DELETE_FAILED": "La suppression des données n'a pas pu être préparée.",
   "error.REMOTE_CLEANUP_FAILED": "Suppression des fichiers du run sur le runtime impossible : ils y restent tant que le runtime n'est pas arrêté.",
+  "error.OUTPUT_DISK_FULL": "Espace disque insuffisant dans le dossier de sortie : {needed_bytes} octets nécessaires, {available_bytes} libres. Libérez de la place puis relancez la collecte.",
   "error.DATA_DELETE_IN_PROGRESS": "Création refusée : la suppression des données locales est en cours ou faite.",
   "confirm.db_restore": "Restaurer la sauvegarde « {backup} » du {taken_at} ? Le fichier de base corrompu est conservé, renommé. Les modifications faites après cette sauvegarde seront perdues.",
   "confirm.db_start_empty": "Repartir d'une base vide ? Le fichier de base corrompu est conservé, renommé ; projets, prompts et historique ne seront plus affichés.",

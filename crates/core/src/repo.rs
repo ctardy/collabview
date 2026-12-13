@@ -549,19 +549,50 @@ impl FailureReason {
     /// EXF-RUN-012, EXF-RUN-015) ; `collecting` → `exit_code`, `timeout`,
     /// `upload_error` (entrée refusée par le lanceur, EXF-RUN-011),
     /// `download_error`, `artifact_corrupt`. Aucune autre paire.
+    ///
+    /// Liste positive et exhaustive (revue du lot C) : une raison ou un
+    /// état ajouté plus tard ne compile pas sans être classé ici.
     #[must_use]
     pub fn admitted_from(self, from: crate::state::RunState) -> bool {
         use crate::state::RunState;
-        match from {
-            RunState::Pending => self == Self::LaunchError,
-            RunState::Uploading => matches!(self, Self::UploadError | Self::LaunchError),
-            RunState::Collecting => !matches!(self, Self::LaunchError),
-            RunState::Running
-            | RunState::Cancelling
-            | RunState::Succeeded
-            | RunState::Failed
-            | RunState::Cancelled
-            | RunState::Interrupted => false,
+        match (from, self) {
+            (RunState::Pending, Self::LaunchError)
+            | (RunState::Uploading, Self::UploadError | Self::LaunchError)
+            | (
+                RunState::Collecting,
+                Self::ExitCode
+                | Self::Timeout
+                | Self::UploadError
+                | Self::DownloadError
+                | Self::ArtifactCorrupt,
+            ) => true,
+            (
+                RunState::Pending,
+                Self::ExitCode
+                | Self::Timeout
+                | Self::UploadError
+                | Self::DownloadError
+                | Self::ArtifactCorrupt,
+            )
+            | (
+                RunState::Uploading,
+                Self::ExitCode | Self::Timeout | Self::DownloadError | Self::ArtifactCorrupt,
+            )
+            | (RunState::Collecting, Self::LaunchError)
+            | (
+                RunState::Running
+                | RunState::Cancelling
+                | RunState::Succeeded
+                | RunState::Failed
+                | RunState::Cancelled
+                | RunState::Interrupted,
+                Self::ExitCode
+                | Self::Timeout
+                | Self::UploadError
+                | Self::DownloadError
+                | Self::ArtifactCorrupt
+                | Self::LaunchError,
+            ) => false,
         }
     }
 }
@@ -1138,11 +1169,14 @@ pub trait RunRepo: Send + Sync {
 #[async_trait]
 pub trait ArtifactRepo: Send + Sync {
     /// Enregistre les fichiers lus dans `manifest.json`, état `listed`,
-    /// tout ou rien.
+    /// tout ou rien, et rend leurs lignes dans l'ordre de `items`. Collecte
+    /// rejouée : un chemin déjà enregistré pour ce run avec la même taille
+    /// et la même empreinte distante est rendu tel quel (état compris).
     ///
     /// # Errors
     /// `NotFound` (run) ; `InvalidInput` (chemin vide, empreinte
-    /// invalide) ; `Constraint` (chemin déjà enregistré pour ce run).
+    /// invalide) ; `Constraint` (chemin en double dans `items`, ou déjà
+    /// enregistré avec une autre taille ou une autre empreinte distante).
     async fn record_listed(
         &self,
         run: &RunId,

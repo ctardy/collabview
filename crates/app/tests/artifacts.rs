@@ -29,22 +29,23 @@ use collabview_app::pilot_host::{
 use collabview_app::services::{AppServices, Backend, PilotInit, ServicesInit};
 use collabview_colab::ClientConfig;
 use collabview_core::colab::{ConnectionInfo, RuntimeSpecKey, Shape, Variant};
+use collabview_core::confirm::{ConfirmError, ConfirmRequest};
 use collabview_core::cost::CuRate;
 use collabview_core::gateway::{
     Bytes, BytesSource, ControlReply, ControlSnippet, DownloadSink, GatewayError, KernelId,
     ProgressSink, RemoteEntry, RemotePath, UploadSource,
 };
 use collabview_core::guard::GuardEventKind;
-use collabview_core::ports::{Clock, RuntimeSession, RuntimeSessionFactory};
+use collabview_core::ports::{Clock, RuntimeSession, RuntimeSessionFactory, UserConfirm};
 use collabview_core::repo::{
     ArtifactRepo, ArtifactState, FailureReason, GuardEventRepo, NewProject, NewPrompt, NewRun,
-    ProjectId, ProjectRepo, PromptKind, PromptRepo, RunId, RunKind, RunRepo, RunTransition,
-    RuntimeRecord, RuntimeRepo,
+    ProjectId, ProjectPatch, ProjectRepo, PromptKind, PromptRepo, RunId, RunKind, RunRepo,
+    RunTransition, RuntimeRecord, RuntimeRepo,
 };
 use collabview_core::runtime::Origin;
 use collabview_core::state::{RunState, RuntimeState};
 use collabview_core::{RuntimeId, SecretString};
-use collabview_engine::collect::{self, CollectError, CollectTarget};
+use collabview_engine::collect::{self, CollectError, CollectTarget, LocalVolume, OutputVolume};
 use collabview_engine::config;
 use collabview_engine::privacy;
 use collabview_store::Storage;
@@ -276,6 +277,21 @@ impl World {
             ids,
         )
     }
+
+    /// Amène un autre run `pending` en `collecting`, directement en base.
+    async fn to_collecting(&self, run: &RunId) {
+        let store = self.open_store().await;
+        for (from, to) in [
+            (RunState::Pending, RunState::Uploading),
+            (RunState::Uploading, RunState::Running),
+            (RunState::Running, RunState::Collecting),
+        ] {
+            RunRepo::transition(&store, run, arc(from, to))
+                .await
+                .unwrap();
+        }
+        Self::close(store).await;
+    }
 }
 
 /// Ferme la base des services (libère le fichier) avant une réouverture.
@@ -409,7 +425,7 @@ async fn exf_art_001_one_wrong_hash_gives_two_verified_one_corrupt_and_run_faile
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     assert!(
@@ -430,10 +446,7 @@ async fn exf_art_001_one_wrong_hash_gives_two_verified_one_corrupt_and_run_faile
             ("sous/b.obj", ArtifactState::Verified),
         ]
     );
-    assert_eq!(
-        got.failure_reason(),
-        Ok(Some(FailureReason::ArtifactCorrupt))
-    );
+    assert_eq!(got.failure_reason(), Some(FailureReason::ArtifactCorrupt));
     let corrupt = &report.artifacts[1];
     assert_eq!(corrupt.sha256.as_deref(), Some(sha(b"CCCCC").as_str()));
     assert_eq!(corrupt.local_path, None);
@@ -446,11 +459,12 @@ async fn exf_art_001_one_wrong_hash_gives_two_verified_one_corrupt_and_run_faile
     );
     shut(app).await;
 
-    // Le lancement (lot B) applique le verdict : collecting → failed.
+    // `collect_run` applique le verdict (revue du lot C) : collecting →
+    // failed (`artifact_corrupt`), relu en base.
+    assert_eq!(got.run.state, RunState::Failed);
     let store = w.open_store().await;
-    let mut t = arc(RunState::Collecting, RunState::Failed);
-    t.failure_reason = got.failure_reason().unwrap();
-    let run = RunRepo::transition(&store, &p.run, t).await.unwrap();
+    let run = RunRepo::get(&store, &p.run).await.unwrap();
+    assert_eq!(run, got.run);
     assert_eq!(run.state, RunState::Failed);
     assert_eq!(run.failure_reason, Some(FailureReason::ArtifactCorrupt));
     let rows = ArtifactRepo::list_by_run(&store, &p.run).await.unwrap();
@@ -469,21 +483,23 @@ async fn exf_art_001_all_verified_or_empty_manifest_is_success() {
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
-    assert_eq!(got.failure_reason(), Ok(None));
+    assert_eq!(got.failure_reason(), None);
     assert!(got.outcome.unwrap().artifacts.is_empty());
     shut(app).await;
 }
 
 /// EXF-ART-001, consigne du lot C : le dossier de sortie qui disparaît
 /// pendant la collecte donne une erreur explicite (`OutputDirMissing`), et
-/// le dossier n'est jamais recréé ; absent dès le début, idem.
+/// le dossier n'est jamais recréé ; absent dès le début (autre run), idem.
+/// Dans les deux cas le run reçoit son verdict (`failed`/`download_error`).
 #[tokio::test(flavor = "multi_thread")]
 async fn exf_art_001_output_dir_vanishing_during_collection_is_an_explicit_error() {
     let w = World::new();
-    let (p, _) = w.prepare(false, 1).await;
+    let (p, ids) = w.prepare(false, 2).await;
+    w.to_collecting(&ids[1]).await;
     let remote = Remote::new();
     remote.put_out(&p.run, "a.stl", b"AAA");
     remote.put_out(&p.run, "b.stl", b"BBB");
@@ -501,27 +517,35 @@ async fn exf_art_001_output_dir_vanishing_during_collection_is_an_explicit_error
         )),
         fail_delete: false,
         uploads: AtomicUsize::new(0),
+        lie_on: None,
     });
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*vanishing, p.run.as_str(), "t")
+        .collect_run(&*vanishing, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     assert_eq!(
         got.outcome.as_ref().unwrap_err(),
         &CollectError::OutputDirMissing
     );
-    assert_eq!(got.failure_reason(), Ok(Some(FailureReason::DownloadError)));
+    assert_eq!(got.failure_reason(), Some(FailureReason::DownloadError));
+    assert_eq!(got.run.state, RunState::Failed);
+    assert_eq!(
+        got.refusal("t").map(|e| e.code),
+        Some(ErrorCode::OutputDirMissing)
+    );
     assert!(!p.output_dir.exists(), "jamais recréé");
 
-    // Absent dès le début.
+    // Absent dès le début (autre run).
     let again = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, ids[1].as_str(), "t")
         .await
         .unwrap();
     assert_eq!(again.outcome.unwrap_err(), CollectError::OutputDirMissing);
+    assert_eq!(again.run.state, RunState::Failed);
+    assert_eq!(again.run.failure_reason, Some(FailureReason::DownloadError));
     assert!(!p.output_dir.exists());
     shut(app).await;
 
@@ -538,33 +562,33 @@ async fn exf_art_001_output_dir_vanishing_during_collection_is_an_explicit_error
 #[tokio::test(flavor = "multi_thread")]
 async fn exf_art_001_missing_or_malformed_manifest_fails_explicitly() {
     let w = World::new();
-    let (p, _) = w.prepare(false, 1).await;
+    let (p, ids) = w.prepare(false, 2).await;
+    w.to_collecting(&ids[1]).await;
     let remote = Remote::new();
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     assert_eq!(
         got.outcome.as_ref().unwrap_err(),
         &CollectError::ManifestMissing
     );
-    assert_eq!(got.failure_reason(), Ok(Some(FailureReason::DownloadError)));
-    remote.put(&p.run, "manifest.json", b"[{\"path\": \"a\"");
+    assert_eq!(got.failure_reason(), Some(FailureReason::DownloadError));
+    assert_eq!(got.run.state, RunState::Failed);
+    remote.put(&ids[1], "manifest.json", b"[{\"path\": \"a\"");
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, ids[1].as_str(), "t")
         .await
         .unwrap();
     assert!(matches!(
         got.outcome.as_ref().unwrap_err(),
         CollectError::ManifestInvalid(_)
     ));
-    assert_eq!(
-        got.failure_reason(),
-        Ok(Some(FailureReason::ArtifactCorrupt))
-    );
+    assert_eq!(got.failure_reason(), Some(FailureReason::ArtifactCorrupt));
+    assert_eq!(got.run.failure_reason, Some(FailureReason::ArtifactCorrupt));
     shut(app).await;
 }
 
@@ -586,7 +610,7 @@ async fn exf_art_002_unlisted_file_reported_not_downloaded_and_missing_file_fail
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     let report = got.outcome.as_ref().unwrap();
@@ -603,7 +627,7 @@ async fn exf_art_002_unlisted_file_reported_not_downloaded_and_missing_file_fail
             ("absent.stl", ArtifactState::Failed)
         ]
     );
-    assert_eq!(got.failure_reason(), Ok(Some(FailureReason::DownloadError)));
+    assert_eq!(got.failure_reason(), Some(FailureReason::DownloadError));
     assert_eq!(tree(&p.output_dir.join(p.run.as_str())), ["a.stl"]);
     shut(app).await;
 }
@@ -638,7 +662,7 @@ async fn exf_dat_004_forged_remote_fingerprint_marks_artifact_corrupt() {
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     let report = got.outcome.as_ref().unwrap();
@@ -652,10 +676,7 @@ async fn exf_dat_004_forged_remote_fingerprint_marks_artifact_corrupt() {
         assert!(a.sha256.is_some(), "empreinte locale enregistrée");
         assert_eq!(a.size_bytes, 5);
     }
-    assert_eq!(
-        got.failure_reason(),
-        Ok(Some(FailureReason::ArtifactCorrupt))
-    );
+    assert_eq!(got.failure_reason(), Some(FailureReason::ArtifactCorrupt));
     assert_eq!(tree(&p.output_dir.join(p.run.as_str())), ["ok.bin"]);
     shut(app).await;
 }
@@ -692,7 +713,7 @@ async fn exf_art_003_hostile_manifest_never_writes_outside_the_run_dir() {
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     let report = got.outcome.as_ref().unwrap();
@@ -743,7 +764,7 @@ async fn exf_art_004_existing_local_file_is_never_overwritten() {
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     let a = &got.outcome.as_ref().unwrap().artifacts[0];
@@ -780,11 +801,11 @@ async fn partial_art_005_redownload_writes_a_new_verified_copy() {
         run_id: p.run.clone(),
         output_dir: p.output_dir.clone(),
     };
-    let report = collect::collect(&*remote.session, &store, &target)
+    let report = collect::collect(&*remote.session, &store, &LocalVolume, &target)
         .await
         .unwrap();
     let id = report.artifacts[0].id.clone();
-    let again = collect::redownload(&*remote.session, &store, &target, &id)
+    let again = collect::redownload(&*remote.session, &store, &LocalVolume, &target, &id)
         .await
         .unwrap();
     assert_eq!(again.state, ArtifactState::Verified);
@@ -798,7 +819,7 @@ async fn partial_art_005_redownload_writes_a_new_verified_copy() {
         output_dir: p.output_dir.clone(),
     };
     assert_eq!(
-        collect::redownload(&*remote.session, &store, &other, &id)
+        collect::redownload(&*remote.session, &store, &LocalVolume, &other, &id)
             .await
             .unwrap_err(),
         CollectError::UnknownArtifact
@@ -821,17 +842,17 @@ async fn partial_art_006_full_output_log_has_output_bytes_seen_size() {
         output_dir: p.output_dir.clone(),
     };
     let seen = 70_000u64;
-    let path = collect::download_output_log(&*remote.session, &target, seen)
+    let path = collect::download_output_log(&*remote.session, &LocalVolume, &target, seen)
         .await
         .unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().len(), seen);
     assert_eq!(std::fs::read(&path).unwrap(), &log[..70_000]);
-    let second = collect::download_output_log(&*remote.session, &target, seen)
+    let second = collect::download_output_log(&*remote.session, &LocalVolume, &target, seen)
         .await
         .unwrap();
     assert!(second.ends_with("output (1).log"), "{second:?}");
     assert_eq!(
-        collect::download_output_log(&*remote.session, &target, 80_001)
+        collect::download_output_log(&*remote.session, &LocalVolume, &target, 80_001)
             .await
             .unwrap_err(),
         CollectError::LogShorter {
@@ -857,7 +878,7 @@ async fn exf_art_007_downloaded_artifact_carries_zone_identifier() {
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     let a = &got.outcome.as_ref().unwrap().artifacts[0];
@@ -869,6 +890,7 @@ async fn exf_art_007_downloaded_artifact_carries_zone_identifier() {
     );
     let log = collect::download_output_log(
         &*remote.session,
+        &LocalVolume,
         &CollectTarget {
             run_id: p.run.clone(),
             output_dir: p.output_dir.clone(),
@@ -900,10 +922,10 @@ async fn exf_art_007_no_provenance_mark_on_linux() {
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
-    assert_eq!(got.failure_reason(), Ok(None));
+    assert_eq!(got.failure_reason(), None);
     assert_eq!(tree(&p.output_dir.join(p.run.as_str())), ["outil"]);
     shut(app).await;
 }
@@ -939,10 +961,10 @@ async fn exf_dat_022_100_mib_download_grows_main_db_by_less_than_1_mib() {
     let before = db_bytes(&w.data_dir());
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
-    assert_eq!(got.failure_reason(), Ok(None));
+    assert_eq!(got.failure_reason(), None);
     let after = db_bytes(&w.data_dir());
     assert!(
         after.saturating_sub(before) < 1024 * 1024,
@@ -997,32 +1019,17 @@ async fn enf_priv_004_refusal_sends_nothing_and_consent_is_recorded_once() {
         on_download: None,
         fail_delete: false,
         uploads: AtomicUsize::new(0),
+        lie_on: None,
     };
     let app = w.launch();
-    // Ce que fait le lancement d'un run (lot B) : permis, puis envoi.
-    let send = |app: &App| {
+    let permit = |app: &App| {
         let svc = Arc::clone(&app.svc);
         let project = p.project.clone();
-        let counting = &counting;
-        let run = p.run.clone();
-        async move {
-            let permit = svc.upload_permit(project.as_str(), "t").await?;
-            let progress: ProgressSink = Arc::new(|_| {});
-            privacy::upload_with_permit(
-                counting,
-                &permit,
-                &RemotePath(format!("{}/in/photo.jpg", run_dir(&run))),
-                Box::new(BytesSource::new(b"pixels".to_vec())),
-                progress,
-            )
-            .await
-            .unwrap();
-            Ok::<bool, collabview_app::error::AppError>(permit.asked())
-        }
+        async move { svc.upload_permit(project.as_str(), "t").await }
     };
 
     app.dialogs.answers.lock().unwrap().push_back(false);
-    let err = send(&app).await.unwrap_err();
+    let err = permit(&app).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NotConfirmed);
     assert_eq!(counting.uploads.load(Ordering::SeqCst), 0);
     assert_eq!(remote.sessions.requests(), 0, "aucune requête au runtime");
@@ -1032,18 +1039,38 @@ async fn enf_priv_004_refusal_sends_nothing_and_consent_is_recorded_once() {
     assert!(message.contains("Google"), "{message}");
 
     app.dialogs.answers.lock().unwrap().push_back(true);
-    assert!(send(&app).await.unwrap(), "boîte montrée");
-    assert_eq!(counting.uploads.load(Ordering::SeqCst), 1);
+    let first = permit(&app).await.unwrap();
+    assert!(first.asked(), "boîte montrée");
+    // Accord enregistré : plus demandé.
+    let second = permit(&app).await.unwrap();
+    assert!(!second.asked(), "plus de boîte");
+    assert_eq!(app.dialogs.asked.lock().unwrap().len(), 2);
+    shut(app).await;
+
+    // Ce que fait le lancement d'un run (lot B) : un permis par fichier,
+    // consommé par l'envoi.
+    let store = w.open_store().await;
+    for (permit, name) in [(first, "photo.jpg"), (second, "masque.png")] {
+        privacy::upload_with_permit(
+            &counting,
+            &store,
+            &store,
+            permit,
+            privacy::UploadRequest {
+                run: p.run.clone(),
+                name: name.to_owned(),
+                src: Box::new(BytesSource::new(b"pixels".to_vec())),
+                progress: Arc::new(|_| {}),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(counting.uploads.load(Ordering::SeqCst), 2);
     assert_eq!(
         remote.file(&p.run, "in/photo.jpg").as_deref(),
         Some(&b"pixels"[..])
     );
-    // Accord enregistré : plus demandé.
-    assert!(!send(&app).await.unwrap(), "plus de boîte");
-    assert_eq!(app.dialogs.asked.lock().unwrap().len(), 2);
-    shut(app).await;
-
-    let store = w.open_store().await;
     let project = ProjectRepo::get(&store, &p.project).await.unwrap();
     assert_eq!(project.upload_consent_at, Some(w.clock.now()));
     World::close(store).await;
@@ -1105,10 +1132,10 @@ async fn enf_priv_003_remote_files_removed_after_run_and_failure_raises_banner()
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
-    assert_eq!(got.failure_reason(), Ok(None));
+    assert_eq!(got.failure_reason(), None);
     let cleanup = got.cleanup.unwrap().unwrap();
     assert!(!cleanup.kept_out);
     assert_eq!(remote.file(&p.run, "in/photo.jpg"), None);
@@ -1145,18 +1172,15 @@ async fn enf_priv_003_remote_files_removed_after_run_and_failure_raises_banner()
         on_download: None,
         fail_delete: true,
         uploads: AtomicUsize::new(0),
+        lie_on: None,
     };
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&failing, second.as_str(), "t")
+        .collect_run(&failing, &LocalVolume, second.as_str(), "t")
         .await
         .unwrap();
-    assert_eq!(
-        got.failure_reason(),
-        Ok(None),
-        "l'issue du run ne change pas"
-    );
+    assert_eq!(got.failure_reason(), None, "l'issue du run ne change pas");
     let err = got.cleanup.unwrap().unwrap_err();
     assert!(matches!(
         err,
@@ -1201,13 +1225,10 @@ async fn enf_priv_003_inputs_removed_but_outputs_kept_when_not_all_verified() {
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
-    assert_eq!(
-        got.failure_reason(),
-        Ok(Some(FailureReason::ArtifactCorrupt))
-    );
+    assert_eq!(got.failure_reason(), Some(FailureReason::ArtifactCorrupt));
     assert!(got.cleanup.unwrap().unwrap().kept_out);
     assert_eq!(remote.file(&p.run, "in/photo.jpg"), None);
     assert!(remote.file(&p.run, "out/a.stl").is_some());
@@ -1291,6 +1312,9 @@ struct Hooked {
     on_download: Option<(String, PathBuf, AtomicBool)>,
     fail_delete: bool,
     uploads: AtomicUsize,
+    /// Fichier dont chaque plage lue est annoncée un octet plus longue que
+    /// demandée (contrat de `download_range` violé).
+    lie_on: Option<String>,
 }
 
 #[async_trait]
@@ -1334,7 +1358,11 @@ impl RuntimeSession for Hooked {
         {
             std::fs::remove_dir_all(dir).unwrap();
         }
-        self.inner.download_range(path, from, len, sink).await
+        let n = self.inner.download_range(path, from, len, sink).await?;
+        match &self.lie_on {
+            Some(name) if path.0.ends_with(name.as_str()) => Ok(len + 1),
+            _ => Ok(n),
+        }
     }
     async fn delete(&self, path: &RemotePath) -> Result<(), GatewayError> {
         if self.fail_delete {
@@ -1423,12 +1451,15 @@ impl RuntimeSession for Stalled {
     }
 }
 
-/// Réfuteur, EXF-ART-004 : le nom `.<run_id>.part` est admis par la liste
-/// blanche et l'identifiant du run est connu du code distant (dossier
-/// `runs/<run_id>/`). Le journal complet (EXF-ART-006) ne doit jamais
-/// tronquer ni déplacer l'artefact vérifié qui porte ce nom.
+/// Réfuteur, EXF-ART-004 : l'identifiant du run est connu du code distant
+/// (dossier `runs/<run_id>/`), qui peut nommer un artefact `.<run_id>.part`.
+/// Ce nom est réservé aux fichiers temporaires de l'application (07 §5,
+/// revue du lot C) : l'artefact est refusé (`failed`, jamais écrit) et le
+/// journal complet (EXF-ART-006) ne tronque ni ne déplace jamais un fichier
+/// existant. Le `.part` lui-même est ouvert par création exclusive
+/// (`partial_art_004_existing_part_is_refused_never_truncated`, moteur).
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_art_004_output_log_part_never_clobbers_a_verified_artifact() {
+async fn partial_art_004_output_log_part_never_clobbers_a_verified_artifact() {
     let w = World::new();
     let (p, _) = w.prepare(false, 1).await;
     let remote = Remote::new();
@@ -1441,27 +1472,37 @@ async fn exf_art_004_output_log_part_never_clobbers_a_verified_artifact() {
         run_id: p.run.clone(),
         output_dir: p.output_dir.clone(),
     };
-    let report = collect::collect(&*remote.session, &store, &target)
+    let report = collect::collect(&*remote.session, &store, &LocalVolume, &target)
         .await
         .unwrap();
     let a = &report.artifacts[0];
-    assert_eq!(a.state, ArtifactState::Verified);
-    let local = PathBuf::from(a.local_path.clone().unwrap());
-    let log = collect::download_output_log(&*remote.session, &target, 7).await;
+    assert_eq!(a.state, ArtifactState::Failed, "nom réservé refusé");
     assert_eq!(
-        std::fs::read(&local).ok().as_deref(),
-        Some(&b"artefact"[..]),
-        "artefact vérifié écrasé par le journal ({log:?})"
+        report.refused,
+        [collect::Refused {
+            artifact_id: a.id.clone(),
+            reason: collabview_core::artifact_path::PathRefusal::TemporaryName,
+        }]
     );
+    let run_local = p.output_dir.join(p.run.as_str());
+    assert!(tree(&run_local).is_empty(), "{:?}", tree(&run_local));
+    let log = collect::download_output_log(&*remote.session, &LocalVolume, &target, 7)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), b"journal");
+    assert_eq!(tree(&run_local), ["output.log"]);
     World::close(store).await;
 }
 
 /// Réfuteur, EXF-ART-001 et ENF-RES-005 : collecte interrompue au milieu
-/// d'un artefact (tâche abandonnée) → aucun fichier laissé sous le nom
-/// final (réservation vide) ni `.part` partiel, non marqué, de contenu
-/// distant.
+/// d'un artefact (tâche abandonnée, application arrêtée) → aucun fichier
+/// laissé sous le nom final (aucune réservation vide : le nom final n'est
+/// créé qu'à la publication du fichier vérifié) ; le `.part` partiel est
+/// retiré par la reprise, au démarrage ou avant toute collecte du run
+/// (décision 1 de la revue du lot C), et l'artefact passe `failed`. La
+/// collecte rejouée réussit, sans erreur de base.
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_art_001_interrupted_collection_leaves_no_reserved_or_part_file() {
+async fn partial_res_005_interrupted_collection_leaves_no_reserved_or_part_file() {
     let w = World::new();
     let (p, _) = w.prepare(false, 1).await;
     let remote = Remote::new();
@@ -1480,20 +1521,47 @@ async fn exf_art_001_interrupted_collection_leaves_no_reserved_or_part_file() {
     };
     let cut = tokio::time::timeout(
         Duration::from_secs(2),
-        collect::collect(&stalled, &store, &target),
+        collect::collect(&stalled, &store, &LocalVolume, &target),
     )
     .await;
     assert!(cut.is_err(), "la collecte devait rester bloquée");
+    let run_local = p.output_dir.join(p.run.as_str());
+    // Assertion d'origine du réfuteur : tâche abandonnée → aucun fichier,
+    // ni sous un nom final ni en `.part` (garde retirée à l'abandon).
+    let during = tree(&run_local);
+    assert!(
+        during.is_empty(),
+        "fichiers laissés à l'abandon : {during:?}"
+    );
+    // Reprise (décision 1).
+    let rec = collect::recover_interrupted(&store, &target).await.unwrap();
+    assert_eq!(rec.failed_artifacts, 1);
+    let rows = ArtifactRepo::list_by_run(&store, &p.run).await.unwrap();
+    assert_eq!(rows[0].state, ArtifactState::Failed);
     World::close(store).await;
-    let left = tree(&p.output_dir.join(p.run.as_str()));
+    let left = tree(&run_local);
     assert!(left.is_empty(), "fichiers laissés : {left:?}");
+
+    // Collecte rejouée : réenregistrement du manifeste sans erreur,
+    // artefact vérifié sous son nom, run `succeeded`.
+    let app = w.launch();
+    let got = app
+        .svc
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
+        .await
+        .unwrap();
+    assert_eq!(got.failure_reason(), None, "{:?}", got.outcome);
+    assert_eq!(got.run.state, RunState::Succeeded);
+    assert_eq!(tree(&run_local), ["x.bin"]);
+    shut(app).await;
 }
 
 /// Réfuteur, EXF-ART-001 : un manifeste hostile dont une taille dépasse
 /// l'entier SQLite (2^63) doit donner un verdict au run, jamais une erreur
-/// de base qui le laisse `collecting` sans issue.
+/// de base qui le laisse `collecting` sans issue : manifeste refusé,
+/// `artifact_corrupt`.
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_art_001_manifest_size_beyond_sql_range_still_gives_a_verdict() {
+async fn partial_art_001_manifest_size_beyond_sql_range_still_gives_a_verdict() {
     let w = World::new();
     let (p, _) = w.prepare(false, 1).await;
     let remote = Remote::new();
@@ -1502,14 +1570,17 @@ async fn exf_art_001_manifest_size_beyond_sql_range_still_gives_a_verdict() {
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*remote.session, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
         .await
         .unwrap();
     assert!(
-        matches!(got.failure_reason(), Ok(Some(_))),
+        got.failure_reason().is_some(),
         "aucun verdict : {:?}",
         got.outcome
     );
+    assert!(matches!(got.outcome, Err(CollectError::ManifestInvalid(_))));
+    assert_eq!(got.run.state, RunState::Failed);
+    assert_eq!(got.run.failure_reason, Some(FailureReason::ArtifactCorrupt));
     shut(app).await;
 }
 
@@ -1519,7 +1590,7 @@ async fn exf_art_001_manifest_size_beyond_sql_range_still_gives_a_verdict() {
 /// profondeur de 16 est admise ; tue la mutation « liste de `out/` limitée
 /// à 2 niveaux », qui survivait).
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_dat_004_longer_remote_file_is_corrupt_and_deep_artifact_is_listed() {
+async fn partial_dat_004_longer_remote_file_is_corrupt_and_deep_artifact_is_listed() {
     let w = World::new();
     let (p, _) = w.prepare(false, 1).await;
     let remote = Remote::new();
@@ -1537,7 +1608,7 @@ async fn exf_dat_004_longer_remote_file_is_corrupt_and_deep_artifact_is_listed()
         run_id: p.run.clone(),
         output_dir: p.output_dir.clone(),
     };
-    let report = collect::collect(&*remote.session, &store, &target)
+    let report = collect::collect(&*remote.session, &store, &LocalVolume, &target)
         .await
         .unwrap();
     let states: Vec<(&str, ArtifactState)> = report
@@ -1554,4 +1625,551 @@ async fn exf_dat_004_longer_remote_file_is_corrupt_and_deep_artifact_is_listed()
     );
     assert!(report.unlisted.is_empty(), "{:?}", report.unlisted);
     World::close(store).await;
+}
+
+// ------------------------------------------------------------ revue du lot C
+
+/// Volume simulé (couture `OutputVolume`) : espaces libres successifs (le
+/// dernier se répète) et marque de provenance en échec ou non. Aucun vrai
+/// disque n'est rempli.
+struct FakeVolume {
+    free: Mutex<VecDeque<u64>>,
+    mark_fails: bool,
+}
+
+impl FakeVolume {
+    fn new(free: &[u64], mark_fails: bool) -> Self {
+        Self {
+            free: Mutex::new(free.iter().copied().collect()),
+            mark_fails,
+        }
+    }
+}
+
+#[async_trait]
+impl OutputVolume for FakeVolume {
+    async fn available_bytes(&self, _dir: &Path) -> std::io::Result<u64> {
+        let mut q = self.free.lock().unwrap();
+        let v = *q.front().unwrap();
+        if q.len() > 1 {
+            q.pop_front();
+        }
+        Ok(v)
+    }
+    async fn mark_provenance(&self, _path: &Path) -> std::io::Result<()> {
+        if self.mark_fails {
+            // exFAT, FAT32 : pas de flux de données alternatif.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "flux de données alternatif non pris en charge",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// ENF-RES-005 (décision 3 de la revue du lot C ; critère complet : tmpfs en
+/// CI) : espace libre < taille + 10 % → téléchargement refusé. Avant la
+/// collecte, sur le total : refus explicite `OUTPUT_DISK_FULL` (paramètres
+/// `needed_bytes`, `available_bytes`), run `failed`/`download_error`, rien
+/// d'écrit. Avant chaque fichier : artefact `failed`, aucun fichier laissé.
+/// Juste assez (taille + 10 % exactement) → admis. Journal complet : même
+/// règle.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_res_005_free_space_below_size_plus_10_percent_refuses_download() {
+    let w = World::new();
+    let (p, ids) = w.prepare(false, 2).await;
+    w.to_collecting(&ids[1]).await;
+    let remote = Remote::new();
+    let a = vec![b'a'; 100];
+    let b = vec![b'b'; 100];
+    for run in &ids {
+        remote.put_out(run, "a.bin", &a);
+        remote.put_out(run, "b.bin", &b);
+        remote.manifest(run, &[("a.bin", 100, sha(&a)), ("b.bin", 100, sha(&b))]);
+    }
+    let app = w.launch();
+    // Total : 200 + 10 % = 220 octets ; 219 libres → refus.
+    let short = FakeVolume::new(&[219], false);
+    let got = app
+        .svc
+        .collect_run(&*remote.session, &short, p.run.as_str(), "t")
+        .await
+        .unwrap();
+    assert_eq!(
+        got.outcome.as_ref().unwrap_err(),
+        &CollectError::InsufficientSpace {
+            needed: 220,
+            available: 219
+        }
+    );
+    assert_eq!(got.run.state, RunState::Failed);
+    assert_eq!(got.run.failure_reason, Some(FailureReason::DownloadError));
+    let refusal = got.refusal("t").unwrap();
+    assert_eq!(refusal.code, ErrorCode::OutputDiskFull);
+    assert_eq!(
+        refusal.params.get("needed_bytes").map(String::as_str),
+        Some("220")
+    );
+    assert_eq!(
+        refusal.params.get("available_bytes").map(String::as_str),
+        Some("219")
+    );
+    assert!(tree(&p.output_dir.join(p.run.as_str())).is_empty());
+
+    // Total admis (220) ; puis 110 pour a.bin (100 + 10 %, admis) et 109
+    // pour b.bin (refusé).
+    let shrinking = FakeVolume::new(&[220, 110, 109], false);
+    let got = app
+        .svc
+        .collect_run(&*remote.session, &shrinking, ids[1].as_str(), "t")
+        .await
+        .unwrap();
+    let states: Vec<(&str, ArtifactState)> = got
+        .outcome
+        .as_ref()
+        .unwrap()
+        .artifacts
+        .iter()
+        .map(|a| (a.remote_path.as_str(), a.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("a.bin", ArtifactState::Verified),
+            ("b.bin", ArtifactState::Failed)
+        ]
+    );
+    assert_eq!(got.run.failure_reason, Some(FailureReason::DownloadError));
+    assert!(
+        got.refusal("t").is_none(),
+        "refus par fichier : pas de refus global"
+    );
+    assert_eq!(tree(&p.output_dir.join(ids[1].as_str())), ["a.bin"]);
+    shut(app).await;
+
+    remote.put(&p.run, "output.log", b"0123456789");
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    assert_eq!(
+        collect::download_output_log(
+            &*remote.session,
+            &FakeVolume::new(&[10], false),
+            &target,
+            10
+        )
+        .await
+        .unwrap_err(),
+        CollectError::InsufficientSpace {
+            needed: 11,
+            available: 10
+        }
+    );
+    assert!(tree(&p.output_dir.join(p.run.as_str())).is_empty());
+}
+
+/// EXF-ART-007 (revue du lot C) : marque de provenance impossible (volume
+/// exFAT simulé par la couture) → artefact `failed`, aucun fichier laissé,
+/// ni sous le nom final ni en `.part`.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_art_007_unsupported_mark_fails_the_artifact_and_leaves_no_file() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    remote.put_out(&p.run, "outil.exe", b"MZ");
+    remote.manifest(&p.run, &[("outil.exe", 2, sha(b"MZ"))]);
+    let app = w.launch();
+    let got = app
+        .svc
+        .collect_run(
+            &*remote.session,
+            &FakeVolume::new(&[u64::MAX], true),
+            p.run.as_str(),
+            "t",
+        )
+        .await
+        .unwrap();
+    let a = &got.outcome.as_ref().unwrap().artifacts[0];
+    assert_eq!(a.state, ArtifactState::Failed);
+    assert_eq!(a.local_path, None);
+    assert_eq!(got.run.failure_reason, Some(FailureReason::DownloadError));
+    assert!(tree(&p.output_dir.join(p.run.as_str())).is_empty());
+    shut(app).await;
+}
+
+/// ENF-PRIV-003 (revue du lot C) : un dossier distant déjà absent (run sans
+/// entrée) compte comme supprimé, jamais comme un échec du nettoyage : ni
+/// bandeau ni `GuardEvent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_priv_003_absent_remote_dir_is_not_a_cleanup_failure() {
+    let w = World::new();
+    let (p, _) = w.prepare(true, 1).await;
+    let remote = Remote::new();
+    remote.put_out(&p.run, "a.stl", b"AAA");
+    remote.manifest(&p.run, &[("a.stl", 3, sha(b"AAA"))]);
+    assert_eq!(remote.file(&p.run, "in/photo.jpg"), None, "aucune entrée");
+    let app = w.launch();
+    let got = app
+        .svc
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
+        .await
+        .unwrap();
+    let cleanup = got.cleanup.unwrap().unwrap();
+    assert_eq!(
+        cleanup.removed,
+        [
+            RemotePath(format!("{}/in", run_dir(&p.run))),
+            RemotePath(format!("{}/out", run_dir(&p.run))),
+        ]
+    );
+    assert!(
+        app.notices
+            .snapshot()
+            .iter()
+            .all(|n| n.code != ErrorCode::RemoteCleanupFailed)
+    );
+    shut(app).await;
+    let store = w.open_store().await;
+    assert!(
+        GuardEventRepo::recent(&store, 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.kind != GuardEventKind::RemoteCleanupFailed)
+    );
+    World::close(store).await;
+}
+
+/// Revue du lot C : `collect_run` n'agit que sur un run `collecting` ;
+/// sinon `ILLEGAL_TRANSITION`, rien de lu ni d'écrit, run inchangé.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_art_001_collect_run_requires_a_collecting_run() {
+    let w = World::new();
+    let (p, ids) = w.prepare(false, 2).await;
+    let remote = Remote::new();
+    remote.put_out(&ids[1], "a.stl", b"AAA");
+    remote.manifest(&ids[1], &[("a.stl", 3, sha(b"AAA"))]);
+    let app = w.launch();
+    let err = app
+        .svc
+        .collect_run(&*remote.session, &LocalVolume, ids[1].as_str(), "t")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::IllegalTransition);
+    assert_eq!(remote.sessions.requests(), 0, "rien de lu");
+    assert!(!p.output_dir.join(ids[1].as_str()).exists());
+    shut(app).await;
+    let store = w.open_store().await;
+    assert_eq!(
+        RunRepo::get(&store, &ids[1]).await.unwrap().state,
+        RunState::Pending
+    );
+    assert!(
+        ArtifactRepo::list_by_run(&store, &ids[1])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    World::close(store).await;
+}
+
+/// EXF-ART-006 (revue du lot C) : une plage annoncée plus longue que
+/// demandée est une violation de contrat explicite, jamais une fin de
+/// lecture silencieuse ; aucun fichier laissé.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_art_006_output_log_range_longer_than_asked_is_an_error() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    remote.put(&p.run, "output.log", b"0123456789");
+    let lying = Hooked {
+        inner: Arc::clone(&remote.session),
+        on_download: None,
+        fail_delete: false,
+        uploads: AtomicUsize::new(0),
+        lie_on: Some("output.log".to_owned()),
+    };
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    let err = collect::download_output_log(&lying, &LocalVolume, &target, 10)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CollectError::Gateway(GatewayError::ContractViolation { .. })
+        ),
+        "{err:?}"
+    );
+    assert!(tree(&p.output_dir.join(p.run.as_str())).is_empty());
+}
+
+/// Confirmation qui ne doit jamais être montrée (projet non sensible).
+struct NoDialog;
+
+#[async_trait]
+impl UserConfirm for NoDialog {
+    async fn confirm(&self, _: ConfirmRequest) -> Result<bool, ConfirmError> {
+        Ok(false)
+    }
+}
+
+/// ENF-PRIV-004 (décision 2 de la revue du lot C) : le permis est lié à son
+/// projet et recontrôlé à l'envoi. Permis d'un autre projet → refusé ; nom
+/// qui n'est pas un seul composant confiné → refusé ; projet passé
+/// `sensitive` après la délivrance du permis → permis périmé, refusé. Aucun
+/// envoi, aucune requête dans ces trois cas.
+#[tokio::test(flavor = "multi_thread")]
+async fn enf_priv_004_permit_is_bound_to_its_project_and_rechecked_at_upload() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    let counting = Hooked {
+        inner: Arc::clone(&remote.session),
+        on_download: None,
+        fail_delete: false,
+        uploads: AtomicUsize::new(0),
+        lie_on: None,
+    };
+    let store = w.open_store().await;
+    let other = ProjectRepo::create(
+        &store,
+        NewProject {
+            name: "Autre projet".to_owned(),
+            description: String::new(),
+            sensitive: false,
+            output_dir: None,
+        },
+    )
+    .await
+    .unwrap();
+    let req = |name: &str| privacy::UploadRequest {
+        run: p.run.clone(),
+        name: name.to_owned(),
+        src: Box::new(BytesSource::new(b"pixels".to_vec())),
+        progress: Arc::new(|_| {}),
+    };
+    let send = |permit, name: &'static str| {
+        let (store, counting) = (&store, &counting);
+        let r = req(name);
+        async move { privacy::upload_with_permit(counting, store, store, permit, r).await }
+    };
+
+    let foreign = privacy::upload_permit(&store, &NoDialog, &other.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(foreign, "photo.jpg").await.unwrap_err(),
+        privacy::UploadError::WrongProject
+    );
+    for bad in ["../photo.jpg", "sous/photo.jpg", ".x.part", ""] {
+        let permit = privacy::upload_permit(&store, &NoDialog, &p.project)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                send(permit, bad).await.unwrap_err(),
+                privacy::UploadError::InvalidName(_)
+            ),
+            "{bad}"
+        );
+    }
+    let stale = privacy::upload_permit(&store, &NoDialog, &p.project)
+        .await
+        .unwrap();
+    ProjectRepo::update(
+        &store,
+        &p.project,
+        ProjectPatch {
+            sensitive: Some(true),
+            ..ProjectPatch::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        send(stale, "photo.jpg").await.unwrap_err(),
+        privacy::UploadError::PermitStale
+    );
+    assert_eq!(counting.uploads.load(Ordering::SeqCst), 0);
+    assert_eq!(remote.sessions.requests(), 0, "aucune requête au runtime");
+
+    // Projet de nouveau non sensible : un permis neuf passe.
+    ProjectRepo::update(
+        &store,
+        &p.project,
+        ProjectPatch {
+            sensitive: Some(false),
+            ..ProjectPatch::default()
+        },
+    )
+    .await
+    .unwrap();
+    let fresh = privacy::upload_permit(&store, &NoDialog, &p.project)
+        .await
+        .unwrap();
+    send(fresh, "photo.jpg").await.unwrap();
+    assert_eq!(counting.uploads.load(Ordering::SeqCst), 1);
+    World::close(store).await;
+}
+
+/// ENF-RES-005 et EXF-ART-001 (revue du lot C) : application arrêtée
+/// brutalement pendant une collecte (simulé : ligne `downloading` et
+/// `.<artifact_id>.part` partiel laissés sur le disque, aucun `Drop`
+/// exécuté). Au démarrage, `recover_interrupted_collections` retire ce
+/// `.part` et celui du journal (`.<run_id>.part`), passe l'artefact
+/// `failed`, et ne touche à aucun autre fichier (un `.notes.part` de
+/// l'utilisateur, un fichier final) ni à un run qui n'est pas `collecting`.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_res_005_startup_recovery_removes_only_app_parts_after_a_crash() {
+    let w = World::new();
+    let (p, ids) = w.prepare(false, 2).await;
+    let store = w.open_store().await;
+    let rows = ArtifactRepo::record_listed(
+        &store,
+        &p.run,
+        vec![collabview_core::repo::NewArtifact {
+            remote_path: "sous/x.bin".to_owned(),
+            size_bytes: 3,
+            remote_sha256: Some(sha(b"xyz")),
+        }],
+    )
+    .await
+    .unwrap();
+    let id = rows[0].id.clone();
+    ArtifactRepo::update(
+        &store,
+        &id,
+        collabview_core::repo::ArtifactUpdate {
+            state: ArtifactState::Downloading,
+            local_path: None,
+            sha256: None,
+        },
+    )
+    .await
+    .unwrap();
+    World::close(store).await;
+    let run_local = p.output_dir.join(p.run.as_str());
+    std::fs::create_dir_all(run_local.join("sous")).unwrap();
+    std::fs::write(
+        run_local
+            .join("sous")
+            .join(format!(".{}.part", id.as_str())),
+        b"x",
+    )
+    .unwrap();
+    std::fs::write(run_local.join(format!(".{}.part", p.run.as_str())), b"jo").unwrap();
+    std::fs::write(run_local.join(".notes.part"), b"utilisateur").unwrap();
+    std::fs::write(run_local.join("a.stl"), b"final").unwrap();
+    // Run non `collecting` : son dossier n'est pas visité.
+    let other_local = p.output_dir.join(ids[1].as_str());
+    std::fs::create_dir_all(&other_local).unwrap();
+    std::fs::write(other_local.join(format!(".{}.part", ids[1].as_str())), b"z").unwrap();
+
+    let app = w.launch();
+    assert_eq!(
+        app.svc.recover_interrupted_collections("t").await.unwrap(),
+        1
+    );
+    shut(app).await;
+    assert_eq!(tree(&run_local), [".notes.part", "a.stl"]);
+    assert_eq!(tree(&other_local), [format!(".{}.part", ids[1].as_str())]);
+    let store = w.open_store().await;
+    assert_eq!(
+        ArtifactRepo::get(&store, &id).await.unwrap().state,
+        ArtifactState::Failed
+    );
+    assert_eq!(
+        RunRepo::get(&store, &p.run).await.unwrap().state,
+        RunState::Collecting,
+        "le verdict du run reste à la collecte rejouée"
+    );
+    World::close(store).await;
+}
+
+/// EXF-ART-004 et ENF-RES-005 (revue du lot C) : une collecte rejouée ne
+/// retélécharge pas un artefact déjà `verified` (pas de copie `a (1).stl`),
+/// et la ligne reste identique.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_art_004_replayed_collection_keeps_verified_artifacts() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    remote.put_out(&p.run, "a.stl", b"AAA");
+    remote.manifest(&p.run, &[("a.stl", 3, sha(b"AAA"))]);
+    let store = w.open_store().await;
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    let first = collect::collect(&*remote.session, &store, &LocalVolume, &target)
+        .await
+        .unwrap();
+    assert_eq!(first.artifacts[0].state, ArtifactState::Verified);
+    let again = collect::collect(&*remote.session, &store, &LocalVolume, &target)
+        .await
+        .unwrap();
+    assert_eq!(again.artifacts, first.artifacts);
+    assert_eq!(tree(&p.output_dir.join(p.run.as_str())), ["a.stl"]);
+    World::close(store).await;
+}
+
+/// ENF-RES-005 (revue du lot C) : sans passer par la reprise au démarrage,
+/// une collecte rejouée après un arrêt brutal (ligne `downloading`,
+/// `.<artifact_id>.part` partiel laissé) reprend d'elle-même : le `.part`
+/// est retiré avant le téléchargement, l'artefact est vérifié sous son nom
+/// et le run `succeeded`.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_res_005_collection_replayed_after_a_crash_recovers_by_itself() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    remote.put_out(&p.run, "x.bin", b"xyz");
+    remote.manifest(&p.run, &[("x.bin", 3, sha(b"xyz"))]);
+    let store = w.open_store().await;
+    let rows = ArtifactRepo::record_listed(
+        &store,
+        &p.run,
+        vec![collabview_core::repo::NewArtifact {
+            remote_path: "x.bin".to_owned(),
+            size_bytes: 3,
+            remote_sha256: Some(sha(b"xyz")),
+        }],
+    )
+    .await
+    .unwrap();
+    ArtifactRepo::update(
+        &store,
+        &rows[0].id,
+        collabview_core::repo::ArtifactUpdate {
+            state: ArtifactState::Downloading,
+            local_path: None,
+            sha256: None,
+        },
+    )
+    .await
+    .unwrap();
+    World::close(store).await;
+    let run_local = p.output_dir.join(p.run.as_str());
+    std::fs::create_dir_all(&run_local).unwrap();
+    std::fs::write(
+        run_local.join(format!(".{}.part", rows[0].id.as_str())),
+        b"x",
+    )
+    .unwrap();
+
+    let app = w.launch();
+    let got = app
+        .svc
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
+        .await
+        .unwrap();
+    assert_eq!(got.failure_reason(), None, "{:?}", got.outcome);
+    assert_eq!(got.run.state, RunState::Succeeded);
+    assert_eq!(tree(&run_local), ["x.bin"]);
+    shut(app).await;
 }

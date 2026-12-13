@@ -509,6 +509,7 @@
   "error.RUNTIMES_ACTIVE": "{count} runtime(s) created by the application are still active: stop them before deleting the data.",
   "error.DATA_DELETE_FAILED": "The data deletion could not be prepared.",
   "error.REMOTE_CLEANUP_FAILED": "The run files could not be deleted from the runtime: they stay there until the runtime is stopped.",
+  "error.OUTPUT_DISK_FULL": "Not enough free space in the output folder: {needed_bytes} bytes needed, {available_bytes} free. Free up space, then collect again.",
   "error.DATA_DELETE_IN_PROGRESS": "Creation refused: local data deletion is under way or done.",
   "confirm.db_restore": "Restore the backup “{backup}” from {taken_at}? The corrupted database file is kept, renamed. Changes made after this backup will be lost.",
   "confirm.db_start_empty": "Start again with an empty database? The corrupted database file is kept, renamed; projects, prompts and history will no longer be shown.",

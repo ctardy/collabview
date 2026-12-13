@@ -5,6 +5,9 @@
 
 // ENF-ERR-001 : exception listée et justifiée (fichier de test).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// ENF-PRIV-004 : ce test de contrat appelle `RuntimeSession::upload` de
+// l'adaptateur directement (aucune entrée de run réelle, faux Colab).
+#![allow(clippy::disallowed_methods)]
 
 mod support;
 

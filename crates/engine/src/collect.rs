@@ -3,6 +3,11 @@
 //! atomique, marque de provenance.
 //!
 //! Déroulé de [`collect`] :
+//! 0. reprise ([`recover_interrupted`], revue du lot C) : les `.part` de
+//!    l'application laissés par une collecte interrompue sont retirés et
+//!    les artefacts restés `downloading` passent `failed` ; la collecte est
+//!    rejouable (`ArtifactRepo::record_listed` rend les lignes connues, un
+//!    artefact déjà `verified` n'est pas retéléchargé) ;
 //! 1. le dossier de sortie du projet doit exister (sinon
 //!    [`CollectError::OutputDirMissing`], jamais recréé en silence) ; le
 //!    dossier du run `<sortie>/<run_id>/` est créé dedans ;
@@ -17,17 +22,25 @@
 //!    absent du manifeste est **signalé** ([`CollectReport::unlisted`],
 //!    `WARN`), jamais téléchargé ; une entrée du manifeste absente de `out/`
 //!    passe `failed` (EXF-ART-002) ;
-//! 5. chaque artefact est téléchargé par plages de 8 Mio dans un fichier
-//!    `.<artifact_id>.part` du même dossier, empreinte calculée au fil de
-//!    l'eau ; taille et SHA-256 comparés au manifeste (EXF-DAT-004) : écart →
-//!    `corrupt`, fichier retiré ; concordance → marque de provenance posée
-//!    sur le `.part` (EXF-ART-007), puis renommage vers le nom final
-//!    **réservé** auparavant par création exclusive : un fichier local
-//!    existant n'est jamais écrasé, le nom reçoit un suffixe `(n)`
-//!    (EXF-ART-004) ;
-//! 6. si le dossier de sortie disparaît pendant la collecte, l'erreur locale
+//! 5. espace libre (ENF-RES-005, couture [`OutputVolume`]) : avant la
+//!    collecte, sur le total à télécharger, puis avant chaque fichier ; il
+//!    faut au moins la taille + 10 % ([`space_needed`]). Refus global →
+//!    [`CollectError::InsufficientSpace`] ; refus d'un fichier → artefact
+//!    `failed` ;
+//! 6. chaque artefact est téléchargé par plages de 8 Mio dans un fichier
+//!    `.<artifact_id>.part` du même dossier, ouvert par **création
+//!    exclusive** (un fichier existant n'est jamais tronqué), empreinte
+//!    calculée au fil de l'eau ; taille et SHA-256 comparés au manifeste
+//!    (EXF-DAT-004) : écart → `corrupt`, fichier retiré ; concordance →
+//!    marque de provenance posée sur le `.part` (EXF-ART-007), puis
+//!    **publication** sous le nom final par lien dur (`hard_link`, qui
+//!    échoue si le nom existe : un fichier local n'est jamais écrasé, le
+//!    nom reçoit un suffixe `(n)`, EXF-ART-004), puis retrait du `.part`.
+//!    Le nom final n'existe donc qu'avec un contenu vérifié et marqué
+//!    (ENF-RES-005) ; une tâche abandonnée retire son `.part` ([`Drop`]) ;
+//! 7. si le dossier de sortie disparaît pendant la collecte, l'erreur locale
 //!    est reclassée en [`CollectError::OutputDirMissing`] et la collecte
-//!    s'arrête (les artefacts restants gardent leur état).
+//!    s'arrête (les artefacts restants passent `failed`).
 //!
 //! Le verdict du run se lit dans [`CollectReport::failure_reason`] : un
 //! artefact `corrupt` → `artifact_corrupt`, sinon un `failed` →
@@ -35,8 +48,9 @@
 //! (EXF-DAT-022) : seuls chemin, taille et empreintes y sont écrits.
 //!
 //! Journaux : identifiants du run et de l'artefact, tailles, empreintes
-//! tronquées ; chemins distants et locaux en `DEBUG` seulement (noms de
-//! fichiers de l'utilisateur, ENF-PRIV-005).
+//! tronquées ; jamais un chemin, ni une chaîne lue sur le runtime (nom de
+//! fichier, champ ou valeur du manifeste, détail d'une réponse : revue du
+//! lot C, ENF-PRIV-005).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -124,8 +138,18 @@ pub enum CollectError {
     /// Écriture locale impossible hors d'un artefact (ex. `output.log`).
     #[error("écriture locale impossible : {0}")]
     LocalIo(String),
-    /// Erreur du runtime pendant la lecture du manifeste ou de `out/`.
-    #[error("runtime : {0}")]
+    /// Espace libre insuffisant (ENF-RES-005) : il faut `needed` octets
+    /// (taille + 10 %), `available` sont libres. Rien n'est téléchargé.
+    #[error("espace libre insuffisant : {needed} octets nécessaires, {available} libres")]
+    InsufficientSpace {
+        /// Octets nécessaires ([`space_needed`]).
+        needed: u64,
+        /// Octets libres sur le volume du dossier de sortie.
+        available: u64,
+    },
+    /// Erreur du runtime pendant la lecture du manifeste ou de `out/`. Le
+    /// message ne recopie aucune chaîne distante ([`gateway_label`]).
+    #[error("runtime : {}", gateway_label(.0))]
     Gateway(#[from] GatewayError),
     /// Erreur de la base.
     #[error("base : {0}")]
@@ -134,22 +158,109 @@ pub enum CollectError {
 
 impl CollectError {
     /// Raison d'échec du run qui en découle (03 §3.3, arc `collecting →
-    /// failed`) ; `None` pour une erreur de la base, que l'appelant traite
-    /// (le run reste `collecting`, rien n'est supposé).
+    /// failed`, revue du lot C) : toute erreur donne un verdict, aucun run
+    /// ne reste `collecting`. Manifeste invalide → `artifact_corrupt` ;
+    /// toute autre erreur, base comprise → `download_error`.
     #[must_use]
-    pub fn failure_reason(&self) -> Option<FailureReason> {
+    pub fn failure_reason(&self) -> FailureReason {
         match self {
-            Self::ManifestInvalid(_) => Some(FailureReason::ArtifactCorrupt),
+            Self::ManifestInvalid(_) => FailureReason::ArtifactCorrupt,
             Self::OutputDirMissing
             | Self::OutputDirUnusable(_)
             | Self::ManifestMissing
             | Self::UnknownArtifact
             | Self::LogShorter { .. }
             | Self::LocalIo(_)
-            | Self::Gateway(_) => Some(FailureReason::DownloadError),
-            Self::Store(_) => None,
+            | Self::InsufficientSpace { .. }
+            | Self::Gateway(_)
+            | Self::Store(_) => FailureReason::DownloadError,
         }
     }
+}
+
+/// Libellé d'une [`GatewayError`] pour les journaux et les motifs : sans
+/// chemin distant ni détail de réponse (chaînes lues sur le runtime).
+#[must_use]
+pub fn gateway_label(e: &GatewayError) -> String {
+    match e {
+        GatewayError::InvalidPath { rule, .. } => format!("chemin distant invalide : {rule}"),
+        GatewayError::ContractViolation { .. } => "réponse du runtime non conforme".to_owned(),
+        GatewayError::LocalTransfer { .. } => "transfert : erreur locale".to_owned(),
+        GatewayError::FileNotFound
+        | GatewayError::ProxyTokenRejected
+        | GatewayError::Timeout
+        | GatewayError::Unreachable { .. }
+        | GatewayError::RangeNotSatisfiable
+        | GatewayError::Rejected { .. }
+        | GatewayError::OutcomeUnknown
+        | GatewayError::KernelNotFound
+        | GatewayError::NotImplemented { .. } => e.to_string(),
+    }
+}
+
+/// Octets libres exigés pour écrire `size` octets (ENF-RES-005) : taille
+/// + 10 %, arrondi au-dessus, saturé à `u64::MAX`.
+#[must_use]
+pub fn space_needed(size: u64) -> u64 {
+    size.saturating_add(size.div_ceil(10))
+}
+
+/// Volume du dossier de sortie : espace libre et marque de provenance
+/// (couture injectable, revue du lot C). [`LocalVolume`] en production ;
+/// les tests simulent un disque presque plein ou un volume sans flux de
+/// données alternatifs sans toucher au vrai disque.
+#[async_trait]
+pub trait OutputVolume: Send + Sync {
+    /// Octets libres sur le volume qui porte `dir`.
+    ///
+    /// # Errors
+    /// Erreur du système.
+    async fn available_bytes(&self, dir: &Path) -> io::Result<u64>;
+    /// Pose la marque de provenance (EXF-ART-007) sur `path`.
+    ///
+    /// # Errors
+    /// Marque impossible à poser (ex. FAT, exFAT) : l'artefact passe
+    /// `failed`, jamais livré sans marque (décision du 2026-12-12).
+    async fn mark_provenance(&self, path: &Path) -> io::Result<()>;
+}
+
+/// Volume réel : `fs4::available_space` (hors de l'exécuteur) et marque du
+/// système ([`artifact_path::provenance_mark`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalVolume;
+
+#[async_trait]
+impl OutputVolume for LocalVolume {
+    async fn available_bytes(&self, dir: &Path) -> io::Result<u64> {
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || fs4::available_space(&dir))
+            .await
+            .map_err(|e| io::Error::other(format!("lecture de l'espace libre interrompue : {e}")))?
+    }
+
+    async fn mark_provenance(&self, path: &Path) -> io::Result<()> {
+        apply_provenance_mark(path).await
+    }
+}
+
+/// Contrôle l'espace libre du volume de `dir` avant d'écrire `size` octets
+/// (ENF-RES-005).
+async fn check_space(volume: &dyn OutputVolume, dir: &Path, size: u64) -> Result<(), CollectError> {
+    let needed = space_needed(size);
+    let available = volume
+        .available_bytes(dir)
+        .await
+        .map_err(|e| CollectError::LocalIo(format!("espace libre illisible : {}", e.kind())))?;
+    if available < needed {
+        tracing::warn!(
+            op = "artifact_collect",
+            needed_bytes = needed,
+            available_bytes = available,
+            "espace libre insuffisant : téléchargement refusé (ENF-RES-005)"
+        );
+        return Err(CollectError::InsufficientSpace { needed, available });
+    }
+    Ok(())
 }
 
 /// Chemin du manifeste refusé par le confinement.
@@ -219,9 +330,26 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Plus grande taille admise : l'entier signé de SQLite (2^63 - 1).
+const MANIFEST_MAX_SIZE: u64 = i64::MAX.unsigned_abs();
+
 fn parse_manifest(data: &[u8]) -> Result<Vec<ManifestEntry>, CollectError> {
-    let entries: Vec<ManifestEntry> = serde_json::from_slice(data)
-        .map_err(|e| CollectError::ManifestInvalid(format!("JSON : {e}")))?;
+    // Motif sans chaîne distante (nom de champ, valeur) : catégorie,
+    // position et longueur seulement (revue du lot C).
+    let entries: Vec<ManifestEntry> = serde_json::from_slice(data).map_err(|e| {
+        let category = match e.classify() {
+            serde_json::error::Category::Io => "lecture",
+            serde_json::error::Category::Syntax => "syntaxe",
+            serde_json::error::Category::Data => "données hors format",
+            serde_json::error::Category::Eof => "fin prématurée",
+        };
+        CollectError::ManifestInvalid(format!(
+            "JSON ({category}) ligne {} colonne {}, {} octets",
+            e.line(),
+            e.column(),
+            data.len()
+        ))
+    })?;
     if entries.len() > MANIFEST_MAX_ENTRIES {
         return Err(CollectError::ManifestInvalid(format!(
             "{} entrées, au plus {MANIFEST_MAX_ENTRIES}",
@@ -238,6 +366,11 @@ fn parse_manifest(data: &[u8]) -> Result<Vec<ManifestEntry>, CollectError> {
         if e.path.is_empty() {
             return Err(CollectError::ManifestInvalid(format!(
                 "entrée {i} : chemin vide"
+            )));
+        }
+        if e.size > MANIFEST_MAX_SIZE {
+            return Err(CollectError::ManifestInvalid(format!(
+                "entrée {i} : taille au-delà de {MANIFEST_MAX_SIZE} octets"
             )));
         }
         if !seen.insert(e.path.as_str()) {
@@ -428,12 +561,47 @@ async fn ensure_dirs(local: &LocalRun, dirs: &[String]) -> io::Result<PathBuf> {
     Ok(p)
 }
 
-/// Nom final réservé (fichier vide créé de façon exclusive) et fichier
-/// `.part` ouvert à côté.
-struct Reserved {
-    final_path: PathBuf,
-    part_path: PathBuf,
-    part: tokio::fs::File,
+/// Nom du fichier temporaire de l'application pour la clé `key`
+/// (identifiant d'artefact, ou du run pour `output.log`). Le confinement
+/// refuse ces noms pour un artefact (`PathRefusal::TemporaryName`).
+fn part_name(key: &str) -> String {
+    format!(".{key}.part")
+}
+
+/// Ouvre `.<key>.part` dans `dir` par **création exclusive** (revue du
+/// lot C) : un fichier existant (reste d'un essai, fichier d'un tiers)
+/// n'est jamais tronqué ni réutilisé → `AlreadyExists`.
+async fn open_part(dir: &Path, key: &str) -> io::Result<(PathBuf, tokio::fs::File)> {
+    let path = dir.join(part_name(key));
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    Ok((path, file))
+}
+
+/// `.part` créé par l'application : retiré quand la garde est lâchée, y
+/// compris quand la tâche de collecte est abandonnée en plein transfert
+/// (ENF-RES-005). Un seul `unlink`, synchrone car `Drop` ne peut pas
+/// attendre ; un échec est journalisé (`WARN`), jamais avalé, et le
+/// fichier sera retiré par [`recover_interrupted`].
+struct PartGuard {
+    path: PathBuf,
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                op = "artifact_collect",
+                error = %e.kind(),
+                "fichier temporaire d'artefact non retiré (repris au prochain démarrage)"
+            );
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -443,17 +611,28 @@ enum ReserveError {
     Exhausted,
 }
 
-async fn reserve(
+/// Dossier de l'artefact (créé sous le dossier du run) et `.part` ouvert.
+async fn open_artifact_part(
     local: &LocalRun,
     planned: &PlannedName,
-    part_key: &str,
-) -> Result<Reserved, ReserveError> {
+    key: &str,
+) -> io::Result<(PathBuf, PartGuard, tokio::fs::File)> {
     let comps = planned.path.components();
     let dirs = comps.get(..comps.len().saturating_sub(1)).unwrap_or(&[]);
-    let dir = ensure_dirs(local, dirs).await.map_err(ReserveError::Io)?;
+    let dir = ensure_dirs(local, dirs).await?;
+    let (path, file) = open_part(&dir, key).await?;
+    Ok((dir, PartGuard { path }, file))
+}
+
+/// Publie le `.part` vérifié sous le premier nom libre (`planned`, puis
+/// suffixes ` (n)`) par lien dur : `hard_link` échoue si le nom existe, un
+/// fichier local n'est donc jamais écrasé (EXF-ART-004), et le nom final
+/// n'apparaît qu'avec le contenu complet (ENF-RES-005). Le flux de
+/// provenance appartient au fichier, il suit le lien.
+async fn publish(dir: &Path, planned: &PlannedName, part: &Path) -> Result<PathBuf, ReserveError> {
     let mut n = planned.suffix;
     let end = planned.suffix.saturating_add(SUFFIX_ATTEMPTS);
-    let final_path = loop {
+    loop {
         if n >= end {
             return Err(ReserveError::Exhausted);
         }
@@ -463,55 +642,11 @@ async fn reserve(
             .last()
             .ok_or(ReserveError::Name(PathRefusal::Empty))?;
         let path = dir.join(name);
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await
-        {
-            Ok(f) => {
-                drop(f);
-                break path;
-            }
+        match tokio::fs::hard_link(part, &path).await {
+            Ok(()) => return Ok(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
             Err(e) => return Err(ReserveError::Io(e)),
         }
-    };
-    // `.part` propre à l'artefact : nom court (pas de dépassement des 255
-    // unités), que seule l'application crée ; un reste d'un essai
-    // précédent du même artefact est réécrit.
-    let part_path = dir.join(format!(".{part_key}.part"));
-    match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&part_path)
-        .await
-    {
-        Ok(part) => Ok(Reserved {
-            final_path,
-            part_path,
-            part,
-        }),
-        Err(e) => {
-            release(&final_path).await;
-            Err(ReserveError::Io(e))
-        }
-    }
-}
-
-/// Retire un fichier de l'application (réservation vide, `.part`) ; un
-/// échec est journalisé (`WARN`), jamais avalé en silence.
-async fn release(path: &Path) {
-    if let Err(e) = tokio::fs::remove_file(path).await
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(
-            op = "artifact_collect",
-            error = %e.kind(),
-            "fichier temporaire d'artefact non retiré"
-        );
-        tracing::debug!(op = "artifact_collect", path = %path.display(), "fichier temporaire non retiré");
     }
 }
 
@@ -615,6 +750,7 @@ fn short(sha: &str) -> &str {
 async fn download_one(
     session: &dyn RuntimeSession,
     repo: &dyn ArtifactRepo,
+    volume: &dyn OutputVolume,
     local: &LocalRun,
     run_dir: &RemotePath,
     row: &Artifact,
@@ -631,21 +767,7 @@ async fn download_one(
         },
     )
     .await?;
-    let outcome = match reserve(local, planned, id.as_str()).await {
-        Err(ReserveError::Io(e)) => Outcome::Failed {
-            cause: format!(
-                "réservation du nom local : {}",
-                classify_local(local, &e).await?
-            ),
-        },
-        Err(ReserveError::Name(r)) => Outcome::Failed {
-            cause: format!("nom local : {r}"),
-        },
-        Err(ReserveError::Exhausted) => Outcome::Failed {
-            cause: format!("aucun nom libre après {SUFFIX_ATTEMPTS} suffixes"),
-        },
-        Ok(r) => transfer(session, local, run_dir, row, r, &expected).await?,
-    };
+    let outcome = transfer(session, volume, local, run_dir, row, planned, &expected).await?;
     let update = match &outcome {
         Outcome::Verified { local_path, sha256 } => {
             tracing::info!(
@@ -696,41 +818,40 @@ async fn download_one(
     Ok(repo.update(id, update).await?)
 }
 
-/// Transfert vers le `.part`, contrôle, marque, renommage. Sur toute issue
-/// autre que `Verified`, le `.part` et la réservation sont retirés.
+/// Espace libre, `.part` exclusif, transfert, contrôle, marque,
+/// publication. Sur toute issue autre que `Verified`, le `.part` est
+/// retiré (garde) et aucun nom final n'a été créé.
 async fn transfer(
     session: &dyn RuntimeSession,
+    volume: &dyn OutputVolume,
     local: &LocalRun,
     run_dir: &RemotePath,
     row: &Artifact,
-    r: Reserved,
+    planned: &PlannedName,
     expected: &str,
 ) -> Result<Outcome, CollectError> {
-    let final_path = r.final_path.clone();
-    let part_path = r.part_path.clone();
-    let out = transfer_inner(session, local, run_dir, row, r, expected).await;
-    if !matches!(out, Ok(Outcome::Verified { .. })) {
-        release(&part_path).await;
-        release(&final_path).await;
+    match check_space(volume, &local.run_dir, row.size_bytes).await {
+        Ok(()) => {}
+        Err(CollectError::InsufficientSpace { needed, available }) => {
+            return Ok(Outcome::Failed {
+                cause: format!(
+                    "espace libre insuffisant (ENF-RES-005) : {needed} octets nécessaires, {available} libres"
+                ),
+            });
+        }
+        Err(CollectError::LocalIo(cause)) => return Ok(Outcome::Failed { cause }),
+        Err(e) => return Err(e),
     }
-    out
-}
-
-async fn transfer_inner(
-    session: &dyn RuntimeSession,
-    local: &LocalRun,
-    run_dir: &RemotePath,
-    row: &Artifact,
-    r: Reserved,
-    expected: &str,
-) -> Result<Outcome, CollectError> {
-    let Reserved {
-        final_path,
-        part_path,
-        part,
-    } = r;
+    let (dir, guard, file) = match open_artifact_part(local, planned, row.id.as_str()).await {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(Outcome::Failed {
+                cause: format!("fichier temporaire : {}", classify_local(local, &e).await?),
+            });
+        }
+    };
     let mut sink = HashingSink {
-        file: part,
+        file,
         hasher: Sha256::new(),
         written: 0,
         io_error: None,
@@ -761,7 +882,7 @@ async fn transfer_inner(
         }
         Err(e) => {
             return Ok(Outcome::Failed {
-                cause: format!("runtime : {e}"),
+                cause: format!("runtime : {}", gateway_label(&e)),
             });
         }
     };
@@ -774,7 +895,7 @@ async fn transfer_inner(
     if !exact || sha256 != expected {
         return Ok(Outcome::Corrupt { sha256 });
     }
-    if let Err(e) = apply_provenance_mark(&part_path).await {
+    if let Err(e) = volume.mark_provenance(&guard.path).await {
         return Ok(Outcome::Failed {
             cause: format!(
                 "marque de provenance (EXF-ART-007) : {}",
@@ -782,19 +903,39 @@ async fn transfer_inner(
             ),
         });
     }
-    let Some(local_path) = final_path.to_str().map(str::to_owned) else {
+    if dir.to_str().is_none() {
         return Ok(Outcome::Failed {
             cause: "chemin local non Unicode".to_owned(),
         });
-    };
-    // Remplace la réservation vide (propre à l'application) par le fichier
-    // vérifié ; le flux de provenance suit le fichier.
-    if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-        return Ok(Outcome::Failed {
-            cause: format!("renommage : {}", classify_local(local, &e).await?),
-        });
     }
-    tracing::debug!(op = "artifact_collect", artifact_id = row.id.as_str(), path = %local_path, "artefact écrit");
+    let final_path = match publish(&dir, planned, &guard.path).await {
+        Ok(p) => p,
+        Err(ReserveError::Io(e)) => {
+            return Ok(Outcome::Failed {
+                cause: format!("publication : {}", classify_local(local, &e).await?),
+            });
+        }
+        Err(ReserveError::Name(r)) => {
+            return Ok(Outcome::Failed {
+                cause: format!("nom local : {r}"),
+            });
+        }
+        Err(ReserveError::Exhausted) => {
+            return Ok(Outcome::Failed {
+                cause: format!("aucun nom libre après {SUFFIX_ATTEMPTS} suffixes"),
+            });
+        }
+    };
+    // Le fichier vérifié vit sous son nom final : le `.part` est retiré.
+    drop(guard);
+    let local_path = match final_path.into_os_string().into_string() {
+        Ok(s) => s,
+        Err(_) => {
+            return Ok(Outcome::Failed {
+                cause: "chemin local non Unicode".to_owned(),
+            });
+        }
+    };
     Ok(Outcome::Verified { local_path, sha256 })
 }
 
@@ -825,19 +966,134 @@ async fn fail_unfinished(repo: &dyn ArtifactRepo, run: &RunId) {
     }
 }
 
+/// Bilan de [`recover_interrupted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Recovery {
+    /// Artefacts restés `downloading`, passés `failed`.
+    pub failed_artifacts: usize,
+    /// Fichiers `.part` de l'application retirés.
+    pub removed_parts: usize,
+}
+
+/// Retire, sous `run_dir` (profondeur ≤ [`MAX_DEPTH`], liens jamais
+/// suivis ni retirés), les fichiers dont le nom figure dans `names`.
+async fn remove_app_parts(run_dir: &Path, names: &BTreeSet<String>) -> Result<usize, CollectError> {
+    let io_err = |e: io::Error| CollectError::LocalIo(format!("reprise : {}", e.kind()));
+    let mut removed = 0usize;
+    let mut stack = vec![(run_dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(e) => e,
+            // Dossier du run (ou de sortie) absent : rien à reprendre.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && depth == 0 => return Ok(0),
+            Err(e) => return Err(io_err(e)),
+        };
+        while let Some(entry) = entries.next_entry().await.map_err(io_err)? {
+            let kind = entry.file_type().await.map_err(io_err)?;
+            if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((entry.path(), depth + 1));
+                }
+                continue;
+            }
+            let ours = kind.is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| names.contains(n));
+            if !ours {
+                continue;
+            }
+            match tokio::fs::remove_file(entry.path()).await {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Reprise d'une collecte interrompue (application arrêtée, tâche
+/// abandonnée ; revue du lot C, ENF-RES-005) : retire les fichiers
+/// temporaires de l'application sous `<sortie>/<run_id>/` (seulement
+/// `.<artifact_id>.part` des artefacts du run et `.<run_id>.part` du
+/// journal : le confinement refuse ces noms pour un artefact, aucun
+/// fichier de l'utilisateur ne les porte), puis passe `failed` les
+/// artefacts restés `downloading`. Appelée au démarrage de l'application
+/// pour chaque run `collecting`, et au début de chaque [`collect`].
+///
+/// # Errors
+/// [`CollectError::LocalIo`] (lecture ou retrait impossible), base.
+pub async fn recover_interrupted(
+    repo: &dyn ArtifactRepo,
+    target: &CollectTarget,
+) -> Result<Recovery, CollectError> {
+    let run = &target.run_id;
+    let rows = repo.list_by_run(run).await?;
+    let mut names: BTreeSet<String> = rows.iter().map(|a| part_name(a.id.as_str())).collect();
+    names.insert(part_name(run.as_str()));
+    let removed_parts = remove_app_parts(&target.output_dir.join(run.as_str()), &names).await?;
+    let mut failed_artifacts = 0usize;
+    for row in rows
+        .iter()
+        .filter(|a| a.state == ArtifactState::Downloading)
+    {
+        repo.update(
+            &row.id,
+            ArtifactUpdate {
+                state: ArtifactState::Failed,
+                local_path: None,
+                sha256: None,
+            },
+        )
+        .await?;
+        failed_artifacts += 1;
+    }
+    if removed_parts > 0 || failed_artifacts > 0 {
+        tracing::info!(
+            op = "artifact_recover",
+            run_id = run.as_str(),
+            removed_parts,
+            failed_artifacts,
+            "collecte interrompue reprise : fichiers temporaires retirés, artefacts en cours passés failed"
+        );
+    }
+    Ok(Recovery {
+        failed_artifacts,
+        removed_parts,
+    })
+}
+
 /// Collecte les artefacts d'un run terminé (voir le module).
 ///
 /// # Errors
 /// [`CollectError`] : dossier de sortie absent ou disparu, manifeste
-/// absent ou invalide, runtime en erreur pendant la lecture du manifeste
-/// ou de `out/`, base. La raison d'échec du run se lit dans
-/// [`CollectError::failure_reason`].
+/// absent ou invalide, espace libre insuffisant, runtime en erreur pendant
+/// la lecture du manifeste ou de `out/`, base. Les artefacts restés
+/// `listed` ou `downloading` passent alors `failed`. La raison d'échec du
+/// run se lit dans [`CollectError::failure_reason`].
 pub async fn collect(
     session: &dyn RuntimeSession,
     repo: &dyn ArtifactRepo,
+    volume: &dyn OutputVolume,
+    target: &CollectTarget,
+) -> Result<CollectReport, CollectError> {
+    let done = collect_inner(session, repo, volume, target).await;
+    if done.is_err() {
+        fail_unfinished(repo, &target.run_id).await;
+    }
+    done
+}
+
+async fn collect_inner(
+    session: &dyn RuntimeSession,
+    repo: &dyn ArtifactRepo,
+    volume: &dyn OutputVolume,
     target: &CollectTarget,
 ) -> Result<CollectReport, CollectError> {
     let run = &target.run_id;
+    recover_interrupted(repo, target).await?;
     let local = prepare_run_dir(target).await?;
     let run_dir = remote_run_dir(run);
     let manifest = read_manifest(session, &run_dir).await?;
@@ -871,6 +1127,11 @@ pub async fn collect(
             "fichiers de out/ absents du manifeste : signalés, non téléchargés (EXF-ART-002)"
         );
     }
+    let failed = ArtifactUpdate {
+        state: ArtifactState::Failed,
+        local_path: None,
+        sha256: None,
+    };
     let mut refused = Vec::new();
     let mut accepted: Vec<(&Artifact, ArtifactPath)> = Vec::new();
     for row in &rows {
@@ -884,15 +1145,7 @@ pub async fn collect(
                     reason = %reason,
                     "chemin d'artefact refusé (EXF-ART-003)"
                 );
-                repo.update(
-                    &row.id,
-                    ArtifactUpdate {
-                        state: ArtifactState::Failed,
-                        local_path: None,
-                        sha256: None,
-                    },
-                )
-                .await?;
+                repo.update(&row.id, failed.clone()).await?;
                 refused.push(Refused {
                     artifact_id: row.id.clone(),
                     reason,
@@ -902,17 +1155,15 @@ pub async fn collect(
     }
     let paths: Vec<ArtifactPath> = accepted.iter().map(|(_, p)| p.clone()).collect();
     let plan = artifact_path::plan_local_names(&paths);
+    let mut to_download: Vec<(&Artifact, PlannedName)> = Vec::new();
     for ((row, _), planned) in accepted.iter().zip(plan) {
+        // Collecte rejouée : un artefact déjà vérifié reste tel quel.
+        if row.state == ArtifactState::Verified {
+            continue;
+        }
         let absent = !listing.truncated && !listing.files.contains_key(&row.remote_path);
         match planned {
-            Ok(planned) if !absent => {
-                if let Err(abort) =
-                    download_one(session, repo, &local, &run_dir, row, &planned).await
-                {
-                    fail_unfinished(repo, run).await;
-                    return Err(abort);
-                }
-            }
+            Ok(planned) if !absent => to_download.push((row, planned)),
             other => {
                 let cause = match other {
                     Err(r) => r.to_string(),
@@ -925,17 +1176,18 @@ pub async fn collect(
                     cause = %cause,
                     "artefact du manifeste non téléchargé"
                 );
-                repo.update(
-                    &row.id,
-                    ArtifactUpdate {
-                        state: ArtifactState::Failed,
-                        local_path: None,
-                        sha256: None,
-                    },
-                )
-                .await?;
+                repo.update(&row.id, failed.clone()).await?;
             }
         }
+    }
+    if !to_download.is_empty() {
+        let total = to_download
+            .iter()
+            .fold(0u64, |acc, (row, _)| acc.saturating_add(row.size_bytes));
+        check_space(volume, &local.run_dir, total).await?;
+    }
+    for (row, planned) in &to_download {
+        download_one(session, repo, volume, &local, &run_dir, row, planned).await?;
     }
     let report = CollectReport {
         artifacts: repo.list_by_run(run).await?,
@@ -968,6 +1220,7 @@ pub async fn collect(
 pub async fn redownload(
     session: &dyn RuntimeSession,
     repo: &dyn ArtifactRepo,
+    volume: &dyn OutputVolume,
     target: &CollectTarget,
     artifact: &ArtifactId,
 ) -> Result<Artifact, CollectError> {
@@ -982,6 +1235,7 @@ pub async fn redownload(
     let done = download_one(
         session,
         repo,
+        volume,
         &local,
         &remote_run_dir(&target.run_id),
         &row,
@@ -997,38 +1251,33 @@ pub async fn redownload(
 /// Télécharge `output.log` complet (EXF-ART-006) : exactement
 /// `bytes_seen` octets (`run.output_bytes_seen`), dans `<sortie>/<run_id>/`
 /// sous un nom libre (`output.log`, `output (1).log`…), marque de
-/// provenance posée. Rend le chemin écrit.
+/// provenance posée. Espace libre contrôlé avant (ENF-RES-005) ; `.part`
+/// exclusif `.<run_id>.part`, publié par lien dur comme un artefact. Rend
+/// le chemin écrit.
 ///
 /// # Errors
 /// [`CollectError::LogShorter`] si le journal distant est plus court ;
-/// dossier de sortie absent ; runtime ; écriture locale.
+/// [`CollectError::InsufficientSpace`] ; plage plus longue que demandée →
+/// `Gateway(ContractViolation)` ; dossier de sortie absent ; runtime ;
+/// écriture locale.
 pub async fn download_output_log(
     session: &dyn RuntimeSession,
+    volume: &dyn OutputVolume,
     target: &CollectTarget,
     bytes_seen: u64,
 ) -> Result<PathBuf, CollectError> {
     let local = prepare_run_dir(target).await?;
     let path = artifact_path::confine("output.log")
         .map_err(|r| CollectError::LocalIo(format!("nom du journal : {r}")))?;
+    check_space(volume, &local.run_dir, bytes_seen).await?;
     // L'identifiant du run nomme le `.part` (un seul journal par run).
-    let r = match reserve(
-        &local,
-        &PlannedName { path, suffix: 0 },
-        target.run_id.as_str(),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(ReserveError::Io(e)) => {
-            return Err(CollectError::LocalIo(classify_local(&local, &e).await?));
-        }
-        Err(ReserveError::Name(r)) => return Err(CollectError::LocalIo(r.to_string())),
-        Err(ReserveError::Exhausted) => {
-            return Err(CollectError::LocalIo("aucun nom libre".to_owned()));
-        }
+    let (part_path, file) = match open_part(&local.run_dir, target.run_id.as_str()).await {
+        Ok(v) => v,
+        Err(e) => return Err(CollectError::LocalIo(classify_local(&local, &e).await?)),
     };
+    let guard = PartGuard { path: part_path };
     let mut sink = HashingSink {
-        file: r.part,
+        file,
         hasher: Sha256::new(),
         written: 0,
         io_error: None,
@@ -1041,7 +1290,13 @@ pub async fn download_output_log(
             let n = session
                 .download_range(&remote, offset, len, &mut sink)
                 .await?;
-            if n == 0 || n > len {
+            if n > len {
+                return Err(GatewayError::ContractViolation {
+                    detail: format!("plage de {n} octets pour {len} demandés"),
+                }
+                .into());
+            }
+            if n == 0 {
                 break;
             }
             offset += n;
@@ -1057,37 +1312,38 @@ pub async fn download_output_log(
     }
     .await;
     drop(sink);
-    let cleanup = || async {
-        release(&r.part_path).await;
-        release(&r.final_path).await;
-    };
     if let Err(e) = fetched {
-        cleanup().await;
         output_dir_state(&local.output_dir).await?;
         return Err(e);
     }
     if offset != bytes_seen {
-        cleanup().await;
         return Err(CollectError::LogShorter {
             expected: bytes_seen,
             got: offset,
         });
     }
-    if let Err(e) = apply_provenance_mark(&r.part_path).await {
-        cleanup().await;
+    if let Err(e) = volume.mark_provenance(&guard.path).await {
         return Err(CollectError::LocalIo(classify_local(&local, &e).await?));
     }
-    if let Err(e) = tokio::fs::rename(&r.part_path, &r.final_path).await {
-        cleanup().await;
-        return Err(CollectError::LocalIo(classify_local(&local, &e).await?));
-    }
+    let planned = PlannedName { path, suffix: 0 };
+    let final_path = match publish(&local.run_dir, &planned, &guard.path).await {
+        Ok(p) => p,
+        Err(ReserveError::Io(e)) => {
+            return Err(CollectError::LocalIo(classify_local(&local, &e).await?));
+        }
+        Err(ReserveError::Name(r)) => return Err(CollectError::LocalIo(r.to_string())),
+        Err(ReserveError::Exhausted) => {
+            return Err(CollectError::LocalIo("aucun nom libre".to_owned()));
+        }
+    };
+    drop(guard);
     tracing::info!(
         op = "output_log_download",
         run_id = target.run_id.as_str(),
         size_bytes = bytes_seen,
         "journal complet téléchargé (EXF-ART-006)"
     );
-    Ok(r.final_path)
+    Ok(final_path)
 }
 
 #[cfg(test)]
@@ -1129,18 +1385,88 @@ mod tests {
         ));
     }
 
+    /// Revue du lot C : une taille au-delà de l'entier SQLite (2^63 - 1)
+    /// rend le manifeste invalide (`artifact_corrupt`), jamais une erreur de
+    /// base ; la borne elle-même est admise.
+    #[test]
+    fn partial_art_001_manifest_size_beyond_i64_is_refused() {
+        let sha = "a".repeat(64);
+        let entry = |size: u64| format!(r#"[{{"path":"a","size":{size},"sha256":"{sha}"}}]"#);
+        let max = i64::MAX.unsigned_abs();
+        assert_eq!(parse_manifest(entry(max).as_bytes()).unwrap()[0].size, max);
+        for size in [max + 1, u64::MAX] {
+            assert!(
+                matches!(
+                    parse_manifest(entry(size).as_bytes()),
+                    Err(CollectError::ManifestInvalid(_))
+                ),
+                "{size}"
+            );
+        }
+    }
+
+    /// Revue du lot C : le motif d'un manifeste refusé ne recopie jamais une
+    /// chaîne distante (nom de champ, valeur) : position, type d'erreur et
+    /// longueur seulement, car il part dans les journaux `ERROR`.
+    #[test]
+    fn partial_art_001_manifest_error_never_copies_remote_strings() {
+        let sha = "a".repeat(64);
+        for bad in [
+            format!(r#"[{{"path":"a","size":3,"sha256":"{sha}","SECRETFIELD":1}}]"#),
+            r#"[{"path":"a","size":"SECRETVALUE","sha256":"x"}]"#.to_owned(),
+            r#"[{"path":"a","size":3,"sha256":SECRETTOKEN}]"#.to_owned(),
+            r#"{"SECRETKEY":1}"#.to_owned(),
+        ] {
+            let Err(CollectError::ManifestInvalid(why)) = parse_manifest(bad.as_bytes()) else {
+                panic!("manifeste accepté : {bad}");
+            };
+            assert!(!why.contains("SECRET"), "{why}");
+            assert!(why.contains(&bad.len().to_string()), "{why}");
+        }
+    }
+
+    /// M3 de la revue du lot C : un `.part` existant (reste d'un essai, ou
+    /// fichier d'un tiers) est refusé, jamais tronqué ni réutilisé.
+    #[tokio::test]
+    async fn partial_art_004_existing_part_is_refused_never_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join(".k.part");
+        tokio::fs::write(&existing, b"verifie").await.unwrap();
+        let err = open_part(dir.path(), "k").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"verifie");
+        let (path, _f) = open_part(dir.path(), "j").await.unwrap();
+        assert_eq!(path, dir.path().join(".j.part"));
+    }
+
     #[test]
     fn collect_error_maps_to_the_collecting_arc_reasons() {
         use collabview_core::state::RunState;
+        // Revue du lot C : toute erreur donne un verdict admis sur l'arc
+        // `collecting → failed` ; aucun run ne reste `collecting`.
         for e in [
             CollectError::OutputDirMissing,
+            CollectError::OutputDirUnusable(String::new()),
             CollectError::ManifestMissing,
-            CollectError::ManifestInvalid(String::new()),
+            CollectError::UnknownArtifact,
+            CollectError::LogShorter {
+                expected: 2,
+                got: 1,
+            },
+            CollectError::LocalIo(String::new()),
+            CollectError::InsufficientSpace {
+                needed: 2,
+                available: 1,
+            },
             CollectError::Gateway(GatewayError::Timeout),
+            CollectError::Store(StoreError::Busy),
         ] {
-            let r = e.failure_reason().unwrap();
-            assert!(r.admitted_from(RunState::Collecting), "{e:?}");
+            assert_eq!(e.failure_reason(), FailureReason::DownloadError, "{e:?}");
         }
-        assert_eq!(CollectError::Store(StoreError::Busy).failure_reason(), None);
+        let corrupt = CollectError::ManifestInvalid(String::new()).failure_reason();
+        assert_eq!(corrupt, FailureReason::ArtifactCorrupt);
+        for r in [FailureReason::DownloadError, FailureReason::ArtifactCorrupt] {
+            assert!(r.admitted_from(RunState::Collecting), "{r:?}");
+        }
     }
 }

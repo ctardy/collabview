@@ -677,6 +677,59 @@ async fn partial_dat_004_artifacts_recorded_all_or_nothing_and_verified_needs_ha
     assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
 }
 
+/// EXF-ART-001 et ENF-RES-005 (revue du lot C) : une collecte rejouée
+/// réenregistre le même manifeste sans erreur de base. Une ligne connue
+/// (même chemin, même taille, même empreinte distante) est rendue telle
+/// quelle, état compris ; un chemin nouveau est inséré `listed` ; une
+/// ligne connue dont la taille ou l'empreinte a changé → `Constraint`, rien
+/// d'écrit.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_art_001_replayed_manifest_keeps_known_rows() {
+    let f = fixture().await;
+    let run = RunRepo::create(&f.store, new_run(&f.project, &f.code, &f.rt))
+        .await
+        .unwrap();
+    let item = |p: &str, size: u64| NewArtifact {
+        remote_path: p.to_owned(),
+        size_bytes: size,
+        remote_sha256: Some(SHA.to_owned()),
+    };
+    let first = ArtifactRepo::record_listed(&f.store, &run.id, vec![item("a.stl", 3)])
+        .await
+        .unwrap();
+    let a = ArtifactRepo::update(
+        &f.store,
+        &first[0].id,
+        ArtifactUpdate {
+            state: ArtifactState::Verified,
+            local_path: Some("a.stl".to_owned()),
+            sha256: Some(SHA.to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    let again =
+        ArtifactRepo::record_listed(&f.store, &run.id, vec![item("b.stl", 3), item("a.stl", 3)])
+            .await
+            .unwrap();
+    assert_eq!(again.len(), 2);
+    assert_eq!(again[1], a, "ligne connue rendue telle quelle");
+    assert_eq!(again[0].remote_path, "b.stl");
+    assert_eq!(again[0].state, ArtifactState::Listed);
+    let err =
+        ArtifactRepo::record_listed(&f.store, &run.id, vec![item("c.stl", 3), item("a.stl", 4)])
+            .await
+            .unwrap_err();
+    assert!(matches!(err, StoreError::Constraint { .. }), "{err:?}");
+    let paths: Vec<String> = ArtifactRepo::list_by_run(&f.store, &run.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.remote_path)
+        .collect();
+    assert_eq!(paths, ["a.stl", "b.stl"], "rien d'écrit sur refus");
+}
+
 /// ENF-PRIV-004 : l'accord d'envoi est daté une fois ; le redonner ne
 /// change pas la date du premier.
 #[tokio::test(flavor = "multi_thread")]

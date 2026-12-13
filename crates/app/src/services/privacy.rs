@@ -2,17 +2,22 @@
 //! 09 §5). API offerte au lancement des runs (lot B) et à l'interface
 //! (lot D) :
 //!
-//! - [`AppServices::upload_permit`] (ENF-PRIV-004) : permis d'envoi d'un
-//!   projet, obtenu avant le **premier** envoi d'une entrée ; boîte native
-//!   pour un projet `sensitive` sans accord ; refus → `NOT_CONFIRMED`, rien
-//!   n'est envoyé. Les entrées partent ensuite par
-//!   `collabview_engine::privacy::upload_with_permit`.
-//! - [`AppServices::collect_run`] (EXF-ART-001 à 004, 007, EXF-DAT-004) :
-//!   collecte vérifiée dans `<dossier de sortie>/<run_id>/`, puis, pour un
-//!   projet `sensitive`, suppression de `in/` (et de `out/` si tout est
-//!   vérifié) sur le runtime (ENF-PRIV-003). Un échec du nettoyage lève le
-//!   bandeau `REMOTE_CLEANUP_FAILED` et écrit le `GuardEvent`
-//!   `remote_cleanup_failed` ; il ne change pas l'issue du run.
+//! - [`AppServices::upload_permit`] (ENF-PRIV-004) : permis d'envoi d'une
+//!   entrée d'un projet ; boîte native pour un projet `sensitive` sans
+//!   accord ; refus → `NOT_CONFIRMED`, rien n'est envoyé. Chaque entrée
+//!   part ensuite par `collabview_engine::privacy::upload_with_permit`, qui
+//!   consomme le permis et le recontrôle (projet, nom, `sensitive`).
+//! - [`AppServices::collect_run`] (EXF-ART-001 à 004, 007, EXF-DAT-004,
+//!   ENF-RES-005) : run `collecting` exigé ; collecte vérifiée dans
+//!   `<dossier de sortie>/<run_id>/`, verdict appliqué (`collecting →
+//!   succeeded` ou `failed` avec sa raison : aucun run ne reste
+//!   `collecting`), puis, pour un projet `sensitive`, suppression de `in/`
+//!   (et de `out/` si tout est vérifié) sur le runtime (ENF-PRIV-003). Un
+//!   échec du nettoyage lève le bandeau `REMOTE_CLEANUP_FAILED` et écrit le
+//!   `GuardEvent` `remote_cleanup_failed` ; il ne change pas l'issue du run.
+//! - [`AppServices::recover_interrupted_collections`] (ENF-RES-005) : au
+//!   démarrage, reprise des collectes interrompues des runs `collecting`
+//!   (`.part` retirés, artefacts `downloading` passés `failed`).
 //! - [`AppServices::stop_offer_after_run`] (ENF-PRIV-003, décision n° 10) :
 //!   proposition d'arrêter le runtime après le dernier run d'un projet
 //!   `sensitive` ; l'interface la montre et, sur accord, appelle l'arrêt
@@ -25,8 +30,9 @@ use std::path::PathBuf;
 
 use collabview_core::ErrorKind;
 use collabview_core::ports::RuntimeSession;
-use collabview_core::repo::{FailureReason, ProjectRepo, RunId, RunRepo};
-use collabview_engine::collect::{self, CollectError, CollectReport, CollectTarget};
+use collabview_core::repo::{FailureReason, ProjectRepo, Run, RunId, RunRepo, RunTransition};
+use collabview_core::state::{RunState, StateMachine as _};
+use collabview_engine::collect::{self, CollectError, CollectReport, CollectTarget, OutputVolume};
 use collabview_engine::privacy::{
     self, CleanupError, CleanupReport, ConsentError, StopOffer, UploadPermit,
 };
@@ -41,23 +47,48 @@ use crate::pilot_host::store_error;
 pub struct RunCollection {
     /// Collecte : compte rendu, ou échec de la collecte entière.
     pub outcome: Result<CollectReport, CollectError>,
+    /// Run relu après l'application du verdict (`succeeded` ou `failed`).
+    pub run: Run,
     /// Nettoyage distant (projet `sensitive` seulement).
     pub cleanup: Option<Result<CleanupReport, CleanupError>>,
 }
 
 impl RunCollection {
     /// Raison d'échec du run (arc `collecting → failed`, 03 §3.3) ; `None`
-    /// si tous les artefacts sont vérifiés. Une erreur de la base pendant
-    /// la collecte rend `Err` : le run reste `collecting`, rien n'est
-    /// supposé.
-    ///
-    /// # Errors
-    /// La [`CollectError`] de la base.
-    pub fn failure_reason(&self) -> Result<Option<FailureReason>, &CollectError> {
+    /// si tous les artefacts sont vérifiés. Toute erreur de la collecte a
+    /// une raison ([`CollectError::failure_reason`]).
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<FailureReason> {
+        verdict(&self.outcome)
+    }
+
+    /// Refus à montrer à l'utilisateur quand la collecte entière a échoué
+    /// pour une cause qu'il peut corriger : dossier de sortie disparu
+    /// (`OUTPUT_DIR_MISSING`), espace libre insuffisant
+    /// (`OUTPUT_DISK_FULL`, paramètres `needed_bytes`, `available_bytes`).
+    /// `None` sinon (la raison d'échec du run suffit).
+    #[must_use]
+    pub fn refusal(&self, cid: &str) -> Option<AppError> {
         match &self.outcome {
-            Ok(report) => Ok(report.failure_reason()),
-            Err(e) => e.failure_reason().map(Some).ok_or(e),
+            Err(CollectError::OutputDirMissing) => Some(AppError::new(
+                ErrorCode::OutputDirMissing,
+                ErrorKind::UserAction,
+                cid,
+            )),
+            Err(CollectError::InsufficientSpace { needed, available }) => Some(
+                AppError::new(ErrorCode::OutputDiskFull, ErrorKind::UserAction, cid)
+                    .with_param("needed_bytes", &needed.to_string())
+                    .with_param("available_bytes", &available.to_string()),
+            ),
+            _ => None,
         }
+    }
+}
+
+fn verdict(outcome: &Result<CollectReport, CollectError>) -> Option<FailureReason> {
+    match outcome {
+        Ok(report) => report.failure_reason(),
+        Err(e) => Some(e.failure_reason()),
     }
 }
 
@@ -90,15 +121,18 @@ impl AppServices {
             })
     }
 
-    /// Collecte des artefacts d'un run terminé, puis nettoyage distant d'un
-    /// projet `sensitive` (voir le module).
+    /// Collecte des artefacts d'un run `collecting`, verdict appliqué,
+    /// puis nettoyage distant d'un projet `sensitive` (voir le module).
     ///
     /// # Errors
-    /// `INVALID_INPUT`, `NOT_FOUND`, `OUTPUT_DIR_MISSING` (projet sans
-    /// dossier de sortie), erreurs de la base avant la collecte.
+    /// `INVALID_INPUT`, `NOT_FOUND`, `ILLEGAL_TRANSITION` (run qui n'est
+    /// pas `collecting` : rien n'est lu ni écrit), `OUTPUT_DIR_MISSING`
+    /// (projet sans dossier de sortie), erreurs de la base (lecture, ou
+    /// écriture du verdict).
     pub async fn collect_run(
         &self,
         session: &dyn RuntimeSession,
+        volume: &dyn OutputVolume,
         run: &str,
         cid: &str,
     ) -> Result<RunCollection, AppError> {
@@ -107,6 +141,18 @@ impl AppServices {
         let r = RunRepo::get(&*store, &id)
             .await
             .map_err(|e| store_error(&e, cid))?;
+        if r.state != RunState::Collecting {
+            tracing::warn!(
+                request_id = cid,
+                run_id = id.as_str(),
+                state = r.state.as_str(),
+                "collecte refusée : run hors de l'état collecting"
+            );
+            return Err(
+                AppError::new(ErrorCode::IllegalTransition, ErrorKind::Fatal, cid)
+                    .with_param("state", r.state.as_str()),
+            );
+        }
         let project = ProjectRepo::get(&*store, &r.project_id)
             .await
             .map_err(|e| store_error(&e, cid))?;
@@ -121,10 +167,34 @@ impl AppServices {
             run_id: id.clone(),
             output_dir: PathBuf::from(output_dir),
         };
-        let outcome = collect::collect(session, &*store, &target).await;
+        let outcome = collect::collect(session, &*store, volume, &target).await;
         if let Err(e) = &outcome {
             tracing::error!(request_id = cid, run_id = id.as_str(), error = %e, "collecte des artefacts en échec");
         }
+        let reason = verdict(&outcome);
+        let change = RunTransition {
+            from: RunState::Collecting,
+            to: if reason.is_some() {
+                RunState::Failed
+            } else {
+                RunState::Succeeded
+            },
+            failure_reason: reason,
+            exit_code: None,
+            started_at: None,
+            ended_at: None,
+            estimated_cu: None,
+        };
+        let run_after = RunRepo::transition(&*store, &id, change)
+            .await
+            .map_err(|e| store_error(&e, cid))?;
+        tracing::info!(
+            request_id = cid,
+            run_id = id.as_str(),
+            state = run_after.state.as_str(),
+            failure_reason = reason.map_or("none", FailureReason::as_str),
+            "verdict de la collecte appliqué"
+        );
         let cleanup = if project.sensitive {
             let all_verified = outcome.as_ref().is_ok_and(CollectReport::all_verified);
             let done = privacy::cleanup_sensitive_run(
@@ -149,7 +219,62 @@ impl AppServices {
         } else {
             None
         };
-        Ok(RunCollection { outcome, cleanup })
+        Ok(RunCollection {
+            outcome,
+            run: run_after,
+            cleanup,
+        })
+    }
+
+    /// Reprise, au démarrage, des collectes interrompues (ENF-RES-005,
+    /// revue du lot C) : pour chaque run `collecting` dont le projet a un
+    /// dossier de sortie, `collect::recover_interrupted`. Tous les runs
+    /// sont tentés ; chaque échec est journalisé (`ERROR`).
+    ///
+    /// # Errors
+    /// Erreurs de la base à la lecture des runs ; sinon le premier échec
+    /// d'une reprise, une fois toutes tentées.
+    pub async fn recover_interrupted_collections(&self, cid: &str) -> Result<usize, AppError> {
+        let store = self.store(cid).await?;
+        let runs = RunRepo::list_unfinished(&*store)
+            .await
+            .map_err(|e| store_error(&e, cid))?;
+        let mut recovered = 0usize;
+        let mut first_error: Option<AppError> = None;
+        for r in runs.iter().filter(|r| r.state == RunState::Collecting) {
+            let output_dir = match ProjectRepo::get(&*store, &r.project_id).await {
+                Ok(p) => p.output_dir,
+                Err(e) => {
+                    tracing::error!(request_id = cid, run_id = r.id.as_str(), error = %e, "reprise de la collecte : projet illisible");
+                    first_error.get_or_insert_with(|| store_error(&e, cid));
+                    continue;
+                }
+            };
+            let Some(output_dir) = output_dir else {
+                continue;
+            };
+            let target = CollectTarget {
+                run_id: r.id.clone(),
+                output_dir: PathBuf::from(output_dir),
+            };
+            match collect::recover_interrupted(&*store, &target).await {
+                Ok(_) => recovered += 1,
+                Err(e) => {
+                    tracing::error!(request_id = cid, run_id = r.id.as_str(), error = %e, "reprise de la collecte en échec");
+                    first_error.get_or_insert_with(|| match &e {
+                        CollectError::Store(s) => store_error(s, cid),
+                        // Lecture ou retrait local impossible (seule autre
+                        // erreur de la reprise) ; motif sans chemin.
+                        _ => AppError::new(ErrorCode::TransferLocalIo, ErrorKind::Retryable, cid)
+                            .with_param("detail", &e.to_string()),
+                    });
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(recovered),
+        }
     }
 
     /// Proposition d'arrêt du runtime après la fin d'un run (ENF-PRIV-003).

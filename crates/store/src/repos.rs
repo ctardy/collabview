@@ -1601,8 +1601,41 @@ fn record_listed_artifacts(
     if !exists {
         return Err(not_found("run", run));
     }
+    // Collecte rejouée (revue du lot C, ENF-RES-005) : une ligne connue de
+    // même taille et même empreinte distante est gardée telle quelle ; un
+    // doublon dans le lot ou une ligne connue qui diffère → `Constraint`,
+    // rien d'écrit (transaction annulée).
+    let mut seen = std::collections::BTreeSet::new();
     let mut ids = Vec::with_capacity(items.len());
+    let mut inserted = 0usize;
     for item in items {
+        if !seen.insert(item.remote_path.as_str()) {
+            return Err(StoreError::Constraint {
+                detail: "artifact.remote_path : chemin en double dans le manifeste".to_owned(),
+            });
+        }
+        let known: Option<(String, i64, Option<String>)> = tx
+            .query_row(
+                "SELECT id, size_bytes, remote_sha256 FROM artifact
+                 WHERE run_id = ?1 AND remote_path = ?2",
+                params![run, item.remote_path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| sql(&e))?;
+        let size = u64_to_sql("artifact.size_bytes", item.size_bytes)?;
+        if let Some((id, known_size, known_sha)) = known {
+            if known_size != size || known_sha != item.remote_sha256 {
+                return Err(StoreError::Constraint {
+                    detail: format!(
+                        "artifact {id} : taille ou empreinte distante différente de l'enregistrement précédent"
+                    ),
+                });
+            }
+            ids.push(id);
+            continue;
+        }
+        inserted += 1;
         let id = new_ulid(now)?;
         tx.execute(
             "INSERT INTO artifact (id, run_id, remote_path, size_bytes, remote_sha256, state)
@@ -1611,7 +1644,7 @@ fn record_listed_artifacts(
                 id,
                 run,
                 item.remote_path,
-                u64_to_sql("artifact.size_bytes", item.size_bytes)?,
+                size,
                 item.remote_sha256,
                 ArtifactState::Listed.as_str(),
             ],
@@ -1620,7 +1653,7 @@ fn record_listed_artifacts(
         ids.push(id);
     }
     tx.commit().map_err(|e| sql(&e))?;
-    tracing::info!(target: "collabview_store", run_id = run, artifacts = ids.len(), "artefacts du manifeste enregistrés");
+    tracing::info!(target: "collabview_store", run_id = run, artifacts = ids.len(), inserted, "artefacts du manifeste enregistrés");
     ids.iter().map(|id| get_artifact(c, id)).collect()
 }
 

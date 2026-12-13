@@ -384,6 +384,18 @@ pub fn run() -> ExitCode {
             let pilot_services = Arc::clone(&setup_services);
             tauri::async_runtime::spawn(async move {
                 pilot_services.start_pilot("startup").await;
+                // Collectes interrompues (ENF-RES-005, revue du lot C) :
+                // `.part` retirés, artefacts `downloading` passés `failed`.
+                if let Err(e) = pilot_services
+                    .recover_interrupted_collections("startup")
+                    .await
+                {
+                    tracing::error!(
+                        op = "artifact_recover",
+                        error_code = e.code.as_str(),
+                        "reprise des collectes interrompues incomplète"
+                    );
+                }
             });
             main_window(app.handle(), started, Arc::clone(&setup_services))?;
             Ok(())

@@ -79,6 +79,10 @@ pub enum PathRefusal {
     /// Le nom suffixé (`a (1).stl`) dépasserait 255 unités UTF-16.
     #[error("nom trop long pour recevoir un suffixe")]
     SuffixTooLong,
+    /// Nom `.<clé>.part` (casse indifférente) : réservé aux fichiers
+    /// temporaires de l'application (07 §5), jamais écrit pour un artefact.
+    #[error("nom de fichier temporaire réservé (.*.part)")]
+    TemporaryName,
 }
 
 /// Chemin d'artefact confiné : composants validés, jamais vide, au plus
@@ -205,7 +209,20 @@ fn check_component(c: &str) -> Result<(), PathRefusal> {
     if is_reserved(c) {
         return Err(PathRefusal::Reserved);
     }
+    if is_temporary_name(c) {
+        return Err(PathRefusal::TemporaryName);
+    }
     Ok(())
+}
+
+/// Nom `.<clé>.part`, casse indifférente : forme des fichiers temporaires
+/// de l'application (07 §5).
+fn is_temporary_name(c: &str) -> bool {
+    const SUFFIX: &str = ".part";
+    c.starts_with('.')
+        && c.len() >= SUFFIX.len()
+        && c.get(c.len() - SUFFIX.len()..)
+            .is_some_and(|end| end.eq_ignore_ascii_case(SUFFIX))
 }
 
 /// Confine un chemin distant relatif à `out/` (voir le module).
@@ -481,6 +498,27 @@ mod tests {
             names,
             ["A.txt", "a (1).txt", "b/x.stl", "B/X (1).STL", "a (2).TXT"]
         );
+    }
+
+    /// Noms `.<clé>.part` réservés aux fichiers temporaires de
+    /// l'application (07 §5, revue du lot C) : refusés à tout niveau, quelle
+    /// que soit la casse (NTFS replie la casse) ; `a.part` reste admis.
+    #[test]
+    fn partial_art_003_app_temporary_names_are_refused() {
+        for bad in [
+            ".01m9j1vf005n12r38r07v3zmg1.part",
+            ".x.part",
+            ".part",
+            ".X.PART",
+            ".x.Part",
+            "d/.x.part",
+            ".x.part/a.stl",
+        ] {
+            assert_eq!(confine(bad), Err(PathRefusal::TemporaryName), "{bad}");
+        }
+        for ok in ["a.part", "x.part.stl", ".bashrc", ".x.parts", "part"] {
+            assert!(confine(ok).is_ok(), "{ok}");
+        }
     }
 
     #[test]

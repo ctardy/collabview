@@ -18,6 +18,7 @@ allow-expect-in-tests = true
 # l'exécuteur) porte un `#[expect(clippy::disallowed_methods, reason)]`.
 # Les fichiers de test les autorisent explicitement (`#![allow]`).
 disallowed-methods = [
+    { path = "collabview_core::ports::RuntimeSession::upload", reason = "envoi sous permis : privacy::upload_with_permit (ENF-PRIV-004, revue du lot C)" },
     { path = "std::thread::sleep", reason = "bloque un fil de l'exécuteur : tokio::time::sleep (ENF-CNC-005)" },
     { path = "std::fs::read", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
     { path = "std::fs::read_to_string", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },

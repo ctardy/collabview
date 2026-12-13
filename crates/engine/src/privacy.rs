@@ -37,12 +37,17 @@ use crate::collect::remote_run_dir;
 /// (paramètre `name` : nom du projet).
 pub const CONSENT_MESSAGE_KEY: &str = "confirm.sensitive_upload";
 
-/// Droit d'envoyer les entrées d'un projet sur un runtime (ENF-PRIV-004).
-/// Ne se construit que par [`upload_permit`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Droit d'envoyer **une** entrée d'un run d'un projet (ENF-PRIV-004).
+/// Ne se construit que par [`upload_permit`] ; ni `Clone` ni `Copy` :
+/// [`upload_with_permit`] le consomme (un permis par envoi, revue du
+/// lot C). Lié à son projet, et à l'état `sensitive` constaté à sa
+/// délivrance : un projet passé `sensitive` depuis rend le permis périmé.
+#[derive(Debug, PartialEq, Eq)]
 pub struct UploadPermit {
     project_id: ProjectId,
     asked: bool,
+    /// Projet `sensitive` avec accord enregistré à la délivrance.
+    covers_sensitive: bool,
 }
 
 impl UploadPermit {
@@ -88,6 +93,7 @@ pub async fn upload_permit(
         return Ok(UploadPermit {
             project_id: p.id,
             asked: false,
+            covers_sensitive: p.sensitive,
         });
     }
     let req = ConfirmRequest {
@@ -115,23 +121,101 @@ pub async fn upload_permit(
     Ok(UploadPermit {
         project_id: p.id,
         asked: true,
+        covers_sensitive: true,
     })
 }
 
-/// Envoi d'une entrée de run sous couvert d'un permis (ENF-PRIV-004) : le
-/// lancement d'un run (lot B) n'envoie une entrée que par cette fonction.
+/// Entrée à envoyer dans `runs/<run_id>/in/<name>` (07 §3).
+pub struct UploadRequest {
+    /// Run du projet du permis.
+    pub run: RunId,
+    /// Nom du fichier : un seul composant confiné (EXF-ART-003).
+    pub name: String,
+    /// Contenu.
+    pub src: Box<dyn UploadSource>,
+    /// Progression.
+    pub progress: ProgressSink,
+}
+
+/// Envoi refusé ou en échec (ENF-PRIV-004).
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum UploadError {
+    /// Le run n'appartient pas au projet du permis : rien n'est envoyé.
+    #[error("permis d'un autre projet que celui du run")]
+    WrongProject,
+    /// Nom d'entrée refusé : pas un seul composant confiné (motif sans le
+    /// nom, ENF-PRIV-005).
+    #[error("nom d'entrée refusé : {0}")]
+    InvalidName(String),
+    /// Le projet est passé `sensitive` sans accord depuis la délivrance du
+    /// permis : un nouveau permis (donc l'accord) est exigé.
+    #[error("permis périmé : le projet est devenu sensible")]
+    PermitStale,
+    /// Envoi en échec sur le runtime.
+    #[error("runtime : {}", crate::collect::gateway_label(.0))]
+    Gateway(#[from] GatewayError),
+    /// Base.
+    #[error("base : {0}")]
+    Store(#[from] StoreError),
+}
+
+/// Envoi d'une entrée de run sous couvert d'un permis, qu'il consomme
+/// (ENF-PRIV-004) : le lancement d'un run (lot B) n'envoie une entrée que
+/// par cette fonction, seule exception au lint `disallowed_methods` sur
+/// `RuntimeSession::upload` (`clippy.toml`). Avant toute requête : le run
+/// doit être du projet du permis, le nom un seul composant confiné, et le
+/// projet relu ne doit pas être devenu `sensitive` sans que le permis le
+/// couvre.
 ///
 /// # Errors
-/// [`GatewayError`] de l'envoi.
+/// [`UploadError`] : refus (aucune requête au runtime), runtime, base.
 pub async fn upload_with_permit(
     session: &dyn RuntimeSession,
-    permit: &UploadPermit,
-    path: &RemotePath,
-    src: Box<dyn UploadSource>,
-    progress: ProgressSink,
-) -> Result<(), GatewayError> {
-    tracing::debug!(op = "upload", project_id = permit.project_id.as_str(), path = %path.0, "envoi sous permis");
-    session.upload(path, src, progress).await
+    projects: &dyn ProjectRepo,
+    runs: &dyn RunRepo,
+    permit: UploadPermit,
+    req: UploadRequest,
+) -> Result<(), UploadError> {
+    let refuse = |e: UploadError| {
+        tracing::warn!(
+            op = "upload",
+            project_id = permit.project_id.as_str(),
+            run_id = req.run.as_str(),
+            reason = %e,
+            "envoi refusé avant toute requête (ENF-PRIV-004)"
+        );
+        e
+    };
+    let run = runs.get(&req.run).await?;
+    if run.project_id != permit.project_id {
+        return Err(refuse(UploadError::WrongProject));
+    }
+    match collabview_core::artifact_path::confine(&req.name) {
+        Ok(p) if p.components().len() == 1 => {}
+        Ok(_) => {
+            return Err(refuse(UploadError::InvalidName(
+                "plusieurs composants".to_owned(),
+            )));
+        }
+        Err(r) => return Err(refuse(UploadError::InvalidName(r.to_string()))),
+    }
+    let project = projects.get(&permit.project_id).await?;
+    if project.sensitive && !(permit.covers_sensitive && project.upload_consent_at.is_some()) {
+        return Err(refuse(UploadError::PermitStale));
+    }
+    let path = RemotePath(format!("{}/in/{}", remote_run_dir(&req.run).0, req.name));
+    tracing::debug!(
+        op = "upload",
+        project_id = permit.project_id.as_str(),
+        run_id = req.run.as_str(),
+        asked = permit.asked,
+        "envoi sous permis"
+    );
+    // Seul appel admis de `RuntimeSession::upload` (ENF-PRIV-004) : le
+    // permis vient d'être consommé et recontrôlé ci-dessus.
+    #[allow(clippy::disallowed_methods)]
+    let sent = session.upload(&path, req.src, req.progress).await;
+    Ok(sent?)
 }
 
 /// Ce qui a été supprimé sur le runtime.

@@ -313,6 +313,12 @@ error_codes! {
     /// échec sur le runtime (ENF-PRIV-003, `GuardEvent`
     /// `remote_cleanup_failed` ; paramètre `run_id`).
     RemoteCleanupFailed = "REMOTE_CLEANUP_FAILED",
+    // --- Jalon 5, lot C : revue (code ajouté le 2026-12-13) ---
+    /// Espace libre du dossier de sortie insuffisant pour collecter les
+    /// artefacts d'un run : il faut la taille + 10 % (ENF-RES-005) ; rien
+    /// n'est téléchargé, run `failed`/`download_error` (paramètres
+    /// `needed_bytes`, `available_bytes`).
+    OutputDiskFull = "OUTPUT_DISK_FULL",
 }
 
 /// Champ `kind` d'`AppError` (02 §4), miroir sérialisable d'[`ErrorKind`].
