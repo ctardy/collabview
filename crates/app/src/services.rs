@@ -107,12 +107,14 @@ pub enum Backend {
 /// ([`AppServices::build_adapters`]) : l'ouverture du coffre est bloquante.
 #[cfg(not(feature = "test-fakes"))]
 #[must_use]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "fabrique appelée seulement dans spawn_blocking (AppServices::build_adapters)"
-)]
 pub fn backend_for(_fakes: &crate::startup::Fakes) -> Backend {
     Backend::Live(Box::new(|| {
+        // Exception limitée à cet appel (revue du lot C) : la fabrique
+        // n'est appelée que dans spawn_blocking (AppServices::build_adapters).
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fabrique appelée seulement dans spawn_blocking (AppServices::build_adapters)"
+        )]
         let vault = collabview_auth::KeyringVault::open()
             .map_err(|e| AdapterError::Vault(VaultUnavailableCause::of(&e)))?;
         Ok(Adapters {
@@ -328,6 +330,10 @@ pub struct AppServices {
     pilot: pilot::PilotCell,
     /// Données locales : maintenance, récupération, suppression (jalon 4).
     data: data::DataCell,
+    /// Reprise des collectes interrompues (ENF-RES-005, 2e revue du
+    /// lot C) : faite une fois, au démarrage ou au premier besoin ; toute
+    /// collecte l'attend (`privacy::recover_interrupted_collections`).
+    collections_recovered: OnceCell<Result<usize, AppError>>,
 }
 
 /// Verrou de l'état partagé ; empoisonné (panique d'un autre fil) : erreur
@@ -670,6 +676,7 @@ impl AppServices {
             runtimes: Mutex::new(RuntimeBook::default()),
             pilot: pilot::PilotCell::new(init.pilot),
             data: data::DataCell::default(),
+            collections_recovered: OnceCell::new(),
         })
     }
 

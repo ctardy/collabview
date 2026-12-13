@@ -138,6 +138,11 @@ pub enum CollectError {
     /// Écriture locale impossible hors d'un artefact (ex. `output.log`).
     #[error("écriture locale impossible : {0}")]
     LocalIo(String),
+    /// Une autre opération sur les fichiers de ce run (collecte,
+    /// « télécharger de nouveau », journal complet, reprise) est en cours
+    /// dans l'application : rien n'est touché, à réessayer.
+    #[error("une opération sur les fichiers de ce run est déjà en cours")]
+    RunBusy,
     /// Espace libre insuffisant (ENF-RES-005) : il faut `needed` octets
     /// (taille + 10 %), `available` sont libres. Rien n'est téléchargé.
     #[error("espace libre insuffisant : {needed} octets nécessaires, {available} libres")]
@@ -172,6 +177,7 @@ impl CollectError {
             | Self::LogShorter { .. }
             | Self::LocalIo(_)
             | Self::InsufficientSpace { .. }
+            | Self::RunBusy
             | Self::Gateway(_)
             | Self::Store(_) => FailureReason::DownloadError,
         }
@@ -571,27 +577,63 @@ fn part_name(key: &str) -> String {
 /// Ouvre `.<key>.part` dans `dir` par **création exclusive** (revue du
 /// lot C) : un fichier existant (reste d'un essai, fichier d'un tiers)
 /// n'est jamais tronqué ni réutilisé → `AlreadyExists`.
-async fn open_part(dir: &Path, key: &str) -> io::Result<(PathBuf, tokio::fs::File)> {
+///
+/// Sous Windows, le fichier est ouvert **sans** `FILE_SHARE_DELETE`
+/// (2e revue du lot C) : tant que l'application le tient ouvert (jusqu'à
+/// la publication), personne ne peut le supprimer ni le renommer ; la
+/// marque `:Zone.Identifier` ne peut donc pas recréer un `.part` vide.
+async fn open_part(dir: &Path, key: &str) -> io::Result<PartGuard> {
     let path = dir.join(part_name(key));
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .await?;
-    Ok((path, file))
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        /// `FILE_SHARE_READ | FILE_SHARE_WRITE`, sans `FILE_SHARE_DELETE`.
+        const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        options.share_mode(SHARE_READ_WRITE);
+    }
+    let file = options.open(&path).await?;
+    Ok(PartGuard {
+        path,
+        file: Some(file),
+    })
 }
 
-/// `.part` créé par l'application : retiré quand la garde est lâchée, y
-/// compris quand la tâche de collecte est abandonnée en plein transfert
-/// (ENF-RES-005). Un seul `unlink`, synchrone car `Drop` ne peut pas
-/// attendre ; un échec est journalisé (`WARN`), jamais avalé, et le
-/// fichier sera retiré par [`recover_interrupted`].
+/// `.part` créé par l'application, **tenu ouvert** jusqu'à la publication :
+/// fermé puis retiré quand la garde est lâchée, y compris quand la tâche de
+/// collecte est abandonnée en plein transfert (ENF-RES-005). Un seul
+/// `unlink`, synchrone car `Drop` ne peut pas attendre ; un échec est
+/// journalisé (`WARN`), jamais avalé, et le fichier sera retiré par
+/// [`recover_interrupted`].
 struct PartGuard {
     path: PathBuf,
+    file: Option<tokio::fs::File>,
+}
+
+impl PartGuard {
+    /// Ferme le fichier en attendant la fin de toute écriture en vol
+    /// (`tokio::fs::File` écrit en tâche de fond : lâché sans attendre, la
+    /// poignée resterait ouverte et, sans `FILE_SHARE_DELETE`, le retrait
+    /// échouerait). Le retrait suit au `Drop`.
+    async fn close(&mut self) {
+        if let Some(file) = self.file.take() {
+            drop(file.into_std().await);
+        }
+    }
+
+    /// Fichier ouvert (présent tant que la garde vit).
+    fn file(&mut self) -> io::Result<&mut tokio::fs::File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("fichier temporaire déjà fermé"))
+    }
 }
 
 impl Drop for PartGuard {
     fn drop(&mut self) {
+        // Fermé d'abord : sans `FILE_SHARE_DELETE`, notre propre poignée
+        // empêcherait le retrait.
+        drop(self.file.take());
         if let Err(e) = std::fs::remove_file(&self.path)
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -616,12 +658,109 @@ async fn open_artifact_part(
     local: &LocalRun,
     planned: &PlannedName,
     key: &str,
-) -> io::Result<(PathBuf, PartGuard, tokio::fs::File)> {
+) -> io::Result<(PathBuf, PartGuard)> {
+    let dir = ensure_dirs(local, planned_dirs(planned)).await?;
+    let guard = open_part(&dir, key).await?;
+    Ok((dir, guard))
+}
+
+/// Dossiers d'un nom planifié (tous les composants sauf le dernier).
+fn planned_dirs(planned: &PlannedName) -> &[String] {
     let comps = planned.path.components();
-    let dirs = comps.get(..comps.len().saturating_sub(1)).unwrap_or(&[]);
-    let dir = ensure_dirs(local, dirs).await?;
-    let (path, file) = open_part(&dir, key).await?;
-    Ok((dir, PartGuard { path }, file))
+    comps.get(..comps.len().saturating_sub(1)).unwrap_or(&[])
+}
+
+/// Le fichier local `path` existe-t-il avec exactement `size` octets et
+/// l'empreinte `sha256` ? `Ok(false)` s'il est absent ou différent.
+async fn local_copy_matches(path: &Path, size: u64, sha256: &str) -> io::Result<bool> {
+    use tokio::io::AsyncReadExt as _;
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata().await?;
+    if !meta.is_file() || meta.len() != size {
+        return Ok(false);
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(buf.get(..n).unwrap_or_default());
+    }
+    Ok(hex(&hasher.finalize()) == sha256)
+}
+
+/// Copie locale d'un artefact `verified` intacte (présence, taille,
+/// SHA-256 enregistrés) ? Une erreur de lecture compte comme « non
+/// intacte » (l'artefact est retéléchargé), journalisée en `WARN`.
+async fn verified_copy_intact(row: &Artifact) -> bool {
+    let (Some(path), Some(sha)) = (row.local_path.as_deref(), row.sha256.as_deref()) else {
+        return false;
+    };
+    match local_copy_matches(Path::new(path), row.size_bytes, sha).await {
+        Ok(intact) => intact,
+        Err(e) => {
+            tracing::warn!(
+                op = "artifact_collect",
+                artifact_id = row.id.as_str(),
+                error = %e.kind(),
+                "copie locale d'un artefact vérifié illisible : retéléchargée"
+            );
+            false
+        }
+    }
+}
+
+/// Runs dont une opération sur les fichiers locaux est en cours dans ce
+/// processus (collecte, « télécharger de nouveau », journal complet,
+/// reprise ; 2e revue du lot C) : deux opérations sur le même run se
+/// marcheraient dessus (`.part` retiré, ligne passée `failed`).
+static BUSY_RUNS: std::sync::LazyLock<std::sync::Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+
+/// Verrou d'un run, rendu quand il est lâché (abandon compris).
+struct RunLock {
+    run: String,
+}
+
+impl RunLock {
+    /// Prend le verrou du run, sans attendre : déjà pris →
+    /// [`CollectError::RunBusy`].
+    fn acquire(run: &RunId) -> Result<Self, CollectError> {
+        let mut busy = BUSY_RUNS
+            .lock()
+            .map_err(|_| CollectError::LocalIo("verrou des runs empoisonné".to_owned()))?;
+        if !busy.insert(run.as_str().to_owned()) {
+            tracing::warn!(
+                op = "artifact_collect",
+                run_id = run.as_str(),
+                "opération refusée : une autre opération sur les fichiers du run est en cours"
+            );
+            return Err(CollectError::RunBusy);
+        }
+        Ok(Self {
+            run: run.as_str().to_owned(),
+        })
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        match BUSY_RUNS.lock() {
+            Ok(mut busy) => {
+                busy.remove(&self.run);
+            }
+            Err(poisoned) => {
+                tracing::error!(op = "artifact_collect", run_id = %self.run, "verrou des runs empoisonné : run libéré quand même");
+                poisoned.into_inner().remove(&self.run);
+            }
+        }
+    }
 }
 
 /// Publie le `.part` vérifié sous le premier nom libre (`planned`, puis
@@ -651,15 +790,15 @@ async fn publish(dir: &Path, planned: &PlannedName, part: &Path) -> Result<PathB
 }
 
 /// Fichier `.part` qui calcule l'empreinte au fil de l'écriture.
-struct HashingSink {
-    file: tokio::fs::File,
+struct HashingSink<'a> {
+    file: &'a mut tokio::fs::File,
     hasher: Sha256,
     written: u64,
     io_error: Option<io::Error>,
 }
 
 #[async_trait]
-impl DownloadSink for HashingSink {
+impl DownloadSink for HashingSink<'_> {
     async fn write(&mut self, data: &[u8]) -> Result<(), GatewayError> {
         self.hasher.update(data);
         self.written += data.len() as u64;
@@ -678,7 +817,7 @@ async fn fetch(
     session: &dyn RuntimeSession,
     path: &RemotePath,
     size: u64,
-    sink: &mut HashingSink,
+    sink: &mut HashingSink<'_>,
 ) -> Result<bool, GatewayError> {
     let mut offset = 0u64;
     while offset < size {
@@ -767,7 +906,16 @@ async fn download_one(
         },
     )
     .await?;
-    let outcome = transfer(session, volume, local, run_dir, row, planned, &expected).await?;
+    let outcome = transfer(&Job {
+        session,
+        volume,
+        local,
+        run_dir,
+        row,
+        planned,
+        expected: &expected,
+    })
+    .await?;
     let update = match &outcome {
         Outcome::Verified { local_path, sha256 } => {
             tracing::info!(
@@ -818,19 +966,26 @@ async fn download_one(
     Ok(repo.update(id, update).await?)
 }
 
+/// Téléchargement d'un artefact : session, volume, dossiers, ligne, nom
+/// planifié, empreinte attendue.
+struct Job<'a> {
+    session: &'a dyn RuntimeSession,
+    volume: &'a dyn OutputVolume,
+    local: &'a LocalRun,
+    run_dir: &'a RemotePath,
+    row: &'a Artifact,
+    planned: &'a PlannedName,
+    expected: &'a str,
+}
+
 /// Espace libre, `.part` exclusif, transfert, contrôle, marque,
-/// publication. Sur toute issue autre que `Verified`, le `.part` est
-/// retiré (garde) et aucun nom final n'a été créé.
-async fn transfer(
-    session: &dyn RuntimeSession,
-    volume: &dyn OutputVolume,
-    local: &LocalRun,
-    run_dir: &RemotePath,
-    row: &Artifact,
-    planned: &PlannedName,
-    expected: &str,
-) -> Result<Outcome, CollectError> {
-    match check_space(volume, &local.run_dir, row.size_bytes).await {
+/// publication, puis fermeture et retrait du `.part` (fermeture attendue :
+/// une écriture encore en vol garderait la poignée), puis contrôle de la
+/// taille du fichier publié. Sur toute issue autre que `Verified`, le
+/// `.part` est retiré et aucun nom final n'a été créé.
+async fn transfer(job: &Job<'_>) -> Result<Outcome, CollectError> {
+    let (local, row) = (job.local, job.row);
+    match check_space(job.volume, &local.run_dir, row.size_bytes).await {
         Ok(()) => {}
         Err(CollectError::InsufficientSpace { needed, available }) => {
             return Ok(Outcome::Failed {
@@ -842,11 +997,61 @@ async fn transfer(
         Err(CollectError::LocalIo(cause)) => return Ok(Outcome::Failed { cause }),
         Err(e) => return Err(e),
     }
-    let (dir, guard, file) = match open_artifact_part(local, planned, row.id.as_str()).await {
+    let (dir, mut guard) = match open_artifact_part(local, job.planned, row.id.as_str()).await {
         Ok(v) => v,
         Err(e) => {
             return Ok(Outcome::Failed {
                 cause: format!("fichier temporaire : {}", classify_local(local, &e).await?),
+            });
+        }
+    };
+    let out = transfer_held(job, &dir, &mut guard).await;
+    guard.close().await;
+    drop(guard);
+    let (local_path, sha256) = match out? {
+        Outcome::Verified { local_path, sha256 } => (local_path, sha256),
+        other => return Ok(other),
+    };
+    // Contrôle du fichier publié (2e revue du lot C) : sa taille doit être
+    // celle vérifiée ; sinon le lien vient d'être créé par nous, il est
+    // retiré et l'artefact échoue.
+    match tokio::fs::metadata(&local_path).await {
+        Ok(m) if m.len() == row.size_bytes => Ok(Outcome::Verified { local_path, sha256 }),
+        other => {
+            let cause = match other {
+                Ok(m) => format!(
+                    "fichier publié de {} octets, {} attendus",
+                    m.len(),
+                    row.size_bytes
+                ),
+                Err(e) => format!("fichier publié illisible : {}", e.kind()),
+            };
+            if let Err(e) = tokio::fs::remove_file(&local_path).await
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                tracing::error!(op = "artifact_collect", artifact_id = row.id.as_str(), error = %e.kind(), "fichier publié incohérent non retiré");
+            }
+            Ok(Outcome::Failed { cause })
+        }
+    }
+}
+
+/// Transfert dans le `.part` tenu ouvert par `guard`, contrôle, marque,
+/// publication par lien dur (le `.part` encore ouvert).
+async fn transfer_held(
+    job: &Job<'_>,
+    dir: &Path,
+    guard: &mut PartGuard,
+) -> Result<Outcome, CollectError> {
+    let (local, row, planned, expected) = (job.local, job.row, job.planned, job.expected);
+    let volume = job.volume;
+    let run_dir = job.run_dir;
+    let part_path = guard.path.clone();
+    let file = match guard.file() {
+        Ok(f) => f,
+        Err(e) => {
+            return Ok(Outcome::Failed {
+                cause: format!("fichier temporaire : {}", e.kind()),
             });
         }
     };
@@ -857,7 +1062,7 @@ async fn transfer(
         io_error: None,
     };
     let remote = child(&child(run_dir, "out"), &row.remote_path);
-    let fetched = fetch(session, &remote, row.size_bytes, &mut sink).await;
+    let fetched = fetch(job.session, &remote, job.row.size_bytes, &mut sink).await;
     let flushed = match &fetched {
         Ok(_) => match sink.file.flush().await {
             Ok(()) => sink.file.sync_all().await,
@@ -865,13 +1070,10 @@ async fn transfer(
         },
         Err(_) => Ok(()),
     };
+    // Le `.part` reste ouvert (garde) jusqu'à la publication.
     let HashingSink {
-        file,
-        hasher,
-        io_error,
-        ..
+        hasher, io_error, ..
     } = sink;
-    drop(file);
     let exact = match fetched {
         Ok(exact) => exact,
         Err(GatewayError::LocalTransfer { .. }) => {
@@ -895,7 +1097,7 @@ async fn transfer(
     if !exact || sha256 != expected {
         return Ok(Outcome::Corrupt { sha256 });
     }
-    if let Err(e) = volume.mark_provenance(&guard.path).await {
+    if let Err(e) = volume.mark_provenance(&part_path).await {
         return Ok(Outcome::Failed {
             cause: format!(
                 "marque de provenance (EXF-ART-007) : {}",
@@ -908,7 +1110,7 @@ async fn transfer(
             cause: "chemin local non Unicode".to_owned(),
         });
     }
-    let final_path = match publish(&dir, planned, &guard.path).await {
+    let final_path = match publish(dir, planned, &part_path).await {
         Ok(p) => p,
         Err(ReserveError::Io(e)) => {
             return Ok(Outcome::Failed {
@@ -926,8 +1128,6 @@ async fn transfer(
             });
         }
     };
-    // Le fichier vérifié vit sous son nom final : le `.part` est retiré.
-    drop(guard);
     let local_path = match final_path.into_os_string().into_string() {
         Ok(s) => s,
         Err(_) => {
@@ -971,6 +1171,9 @@ async fn fail_unfinished(repo: &dyn ArtifactRepo, run: &RunId) {
 pub struct Recovery {
     /// Artefacts restés `downloading`, passés `failed`.
     pub failed_artifacts: usize,
+    /// Artefacts restés `downloading` dont la copie publiée (nom final,
+    /// taille et SHA-256 du manifeste) a été adoptée : `verified`.
+    pub adopted_artifacts: usize,
     /// Fichiers `.part` de l'application retirés.
     pub removed_parts: usize,
 }
@@ -1014,71 +1217,168 @@ async fn remove_app_parts(run_dir: &Path, names: &BTreeSet<String>) -> Result<us
     Ok(removed)
 }
 
+/// Copie publiée d'un artefact `downloading` après un arrêt brutal entre
+/// le lien dur et la mise à jour en base : premier nom (`planned`, puis
+/// suffixes) qui existe avec la taille et le SHA-256 du manifeste, et
+/// qu'aucun autre artefact du run n'occupe. Les noms sont essayés dans
+/// l'ordre de [`publish`] jusqu'au premier nom libre.
+async fn published_copy(
+    local_run_dir: &Path,
+    row: &Artifact,
+    taken: &BTreeSet<String>,
+) -> io::Result<Option<PathBuf>> {
+    let Some(expected) = row.remote_sha256.as_deref() else {
+        return Ok(None);
+    };
+    let Ok(path) = artifact_path::confine(&row.remote_path) else {
+        return Ok(None);
+    };
+    let planned = PlannedName { path, suffix: 0 };
+    let mut dir = local_run_dir.to_path_buf();
+    for d in planned_dirs(&planned) {
+        dir.push(d);
+    }
+    for n in 0..SUFFIX_ATTEMPTS {
+        let Ok(candidate) = planned.path.with_suffix(n) else {
+            return Ok(None);
+        };
+        let Some(name) = candidate.components().last() else {
+            return Ok(None);
+        };
+        let path = dir.join(name);
+        match tokio::fs::symlink_metadata(&path).await {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_file() => continue,
+            Ok(_) => {}
+        }
+        let key = path.to_string_lossy().to_lowercase();
+        if taken.contains(&key) {
+            continue;
+        }
+        if local_copy_matches(&path, row.size_bytes, expected).await? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 /// Reprise d'une collecte interrompue (application arrêtée, tâche
-/// abandonnée ; revue du lot C, ENF-RES-005) : retire les fichiers
+/// abandonnée ; revues du lot C, ENF-RES-005) : retire les fichiers
 /// temporaires de l'application sous `<sortie>/<run_id>/` (seulement
 /// `.<artifact_id>.part` des artefacts du run et `.<run_id>.part` du
 /// journal : le confinement refuse ces noms pour un artefact, aucun
-/// fichier de l'utilisateur ne les porte), puis passe `failed` les
-/// artefacts restés `downloading`. Appelée au démarrage de l'application
-/// pour chaque run `collecting`, et au début de chaque [`collect`].
+/// fichier de l'utilisateur ne les porte). Puis, pour chaque artefact resté
+/// `downloading` : une copie déjà publiée sous son nom final (taille et
+/// SHA-256 du manifeste, arrêt entre le lien dur et la base) est
+/// **adoptée** (marque reposée, `verified`) ; sinon l'artefact passe
+/// `failed` et tout fichier au nom final reste intact (fichier de
+/// l'utilisateur possible). Appelée au démarrage de l'application pour
+/// chaque run `collecting`, et au début de chaque [`collect`]. Prend le
+/// verrou du run.
 ///
 /// # Errors
-/// [`CollectError::LocalIo`] (lecture ou retrait impossible), base.
+/// [`CollectError::RunBusy`] (une opération du run est en cours) ;
+/// [`CollectError::LocalIo`] (lecture ou retrait impossible) ; base.
 pub async fn recover_interrupted(
     repo: &dyn ArtifactRepo,
+    volume: &dyn OutputVolume,
+    target: &CollectTarget,
+) -> Result<Recovery, CollectError> {
+    let _lock = RunLock::acquire(&target.run_id)?;
+    recover_locked(repo, volume, target).await
+}
+
+async fn recover_locked(
+    repo: &dyn ArtifactRepo,
+    volume: &dyn OutputVolume,
     target: &CollectTarget,
 ) -> Result<Recovery, CollectError> {
     let run = &target.run_id;
     let rows = repo.list_by_run(run).await?;
     let mut names: BTreeSet<String> = rows.iter().map(|a| part_name(a.id.as_str())).collect();
     names.insert(part_name(run.as_str()));
-    let removed_parts = remove_app_parts(&target.output_dir.join(run.as_str()), &names).await?;
-    let mut failed_artifacts = 0usize;
+    let local_run_dir = target.output_dir.join(run.as_str());
+    let removed_parts = remove_app_parts(&local_run_dir, &names).await?;
+    let mut taken: BTreeSet<String> = rows
+        .iter()
+        .filter(|a| a.state == ArtifactState::Verified)
+        .filter_map(|a| a.local_path.as_deref().map(str::to_lowercase))
+        .collect();
+    let mut recovery = Recovery {
+        removed_parts,
+        ..Recovery::default()
+    };
     for row in rows
         .iter()
         .filter(|a| a.state == ArtifactState::Downloading)
     {
-        repo.update(
-            &row.id,
-            ArtifactUpdate {
-                state: ArtifactState::Failed,
-                local_path: None,
-                sha256: None,
+        let found = published_copy(&local_run_dir, row, &taken)
+            .await
+            .map_err(|e| CollectError::LocalIo(format!("reprise : {}", e.kind())))?;
+        let adopted = match found {
+            Some(path) => match (volume.mark_provenance(&path).await, path.to_str()) {
+                (Ok(()), Some(p)) => Some(p.to_owned()),
+                (Err(e), _) => {
+                    tracing::warn!(op = "artifact_recover", artifact_id = row.id.as_str(), error = %e.kind(), "copie publiée non adoptée : marque impossible à poser");
+                    None
+                }
+                (Ok(()), None) => None,
             },
-        )
-        .await?;
-        failed_artifacts += 1;
+            None => None,
+        };
+        let update = match adopted {
+            Some(local_path) => {
+                taken.insert(local_path.to_lowercase());
+                recovery.adopted_artifacts += 1;
+                ArtifactUpdate {
+                    state: ArtifactState::Verified,
+                    local_path: Some(local_path),
+                    sha256: row.remote_sha256.clone(),
+                }
+            }
+            None => {
+                recovery.failed_artifacts += 1;
+                ArtifactUpdate {
+                    state: ArtifactState::Failed,
+                    local_path: None,
+                    sha256: None,
+                }
+            }
+        };
+        repo.update(&row.id, update).await?;
     }
-    if removed_parts > 0 || failed_artifacts > 0 {
+    if recovery != Recovery::default() {
         tracing::info!(
             op = "artifact_recover",
             run_id = run.as_str(),
-            removed_parts,
-            failed_artifacts,
-            "collecte interrompue reprise : fichiers temporaires retirés, artefacts en cours passés failed"
+            removed_parts = recovery.removed_parts,
+            adopted_artifacts = recovery.adopted_artifacts,
+            failed_artifacts = recovery.failed_artifacts,
+            "collecte interrompue reprise"
         );
     }
-    Ok(Recovery {
-        failed_artifacts,
-        removed_parts,
-    })
+    Ok(recovery)
 }
 
-/// Collecte les artefacts d'un run terminé (voir le module).
+/// Collecte les artefacts d'un run terminé (voir le module). Prend le
+/// verrou du run : une autre opération en cours sur ce run →
+/// [`CollectError::RunBusy`], rien n'est touché.
 ///
 /// # Errors
-/// [`CollectError`] : dossier de sortie absent ou disparu, manifeste
-/// absent ou invalide, espace libre insuffisant, runtime en erreur pendant
-/// la lecture du manifeste ou de `out/`, base. Les artefacts restés
-/// `listed` ou `downloading` passent alors `failed`. La raison d'échec du
-/// run se lit dans [`CollectError::failure_reason`].
+/// [`CollectError`] : opération du run déjà en cours, dossier de sortie
+/// absent ou disparu, manifeste absent ou invalide, espace libre
+/// insuffisant, runtime en erreur pendant la lecture du manifeste ou de
+/// `out/`, base. Hors `RunBusy`, les artefacts restés `listed` ou
+/// `downloading` passent alors `failed`. La raison d'échec du run se lit
+/// dans [`CollectError::failure_reason`].
 pub async fn collect(
     session: &dyn RuntimeSession,
     repo: &dyn ArtifactRepo,
     volume: &dyn OutputVolume,
     target: &CollectTarget,
 ) -> Result<CollectReport, CollectError> {
+    let _lock = RunLock::acquire(&target.run_id)?;
     let done = collect_inner(session, repo, volume, target).await;
     if done.is_err() {
         fail_unfinished(repo, &target.run_id).await;
@@ -1093,7 +1393,7 @@ async fn collect_inner(
     target: &CollectTarget,
 ) -> Result<CollectReport, CollectError> {
     let run = &target.run_id;
-    recover_interrupted(repo, target).await?;
+    recover_locked(repo, volume, target).await?;
     let local = prepare_run_dir(target).await?;
     let run_dir = remote_run_dir(run);
     let manifest = read_manifest(session, &run_dir).await?;
@@ -1157,8 +1457,12 @@ async fn collect_inner(
     let plan = artifact_path::plan_local_names(&paths);
     let mut to_download: Vec<(&Artifact, PlannedName)> = Vec::new();
     for ((row, _), planned) in accepted.iter().zip(plan) {
-        // Collecte rejouée : un artefact déjà vérifié reste tel quel.
-        if row.state == ArtifactState::Verified {
+        // Collecte rejouée (2e revue du lot C) : un artefact `verified`
+        // n'est pas retéléchargé si sa copie locale est intacte (présence,
+        // taille, SHA-256) ; sinon il l'est (et repasse `failed` si cela
+        // échoue) : `all_verified` n'est jamais vrai sur une copie absente
+        // ou modifiée.
+        if row.state == ArtifactState::Verified && verified_copy_intact(row).await {
             continue;
         }
         let absent = !listing.truncated && !listing.files.contains_key(&row.remote_path);
@@ -1228,6 +1532,7 @@ pub async fn redownload(
     if row.run_id != target.run_id {
         return Err(CollectError::UnknownArtifact);
     }
+    let _lock = RunLock::acquire(&target.run_id)?;
     let path = artifact_path::confine(&row.remote_path)
         .map_err(|r| CollectError::ManifestInvalid(format!("chemin refusé : {r}")))?;
     let local = prepare_run_dir(target).await?;
@@ -1266,16 +1571,20 @@ pub async fn download_output_log(
     target: &CollectTarget,
     bytes_seen: u64,
 ) -> Result<PathBuf, CollectError> {
+    let _lock = RunLock::acquire(&target.run_id)?;
     let local = prepare_run_dir(target).await?;
     let path = artifact_path::confine("output.log")
         .map_err(|r| CollectError::LocalIo(format!("nom du journal : {r}")))?;
     check_space(volume, &local.run_dir, bytes_seen).await?;
     // L'identifiant du run nomme le `.part` (un seul journal par run).
-    let (part_path, file) = match open_part(&local.run_dir, target.run_id.as_str()).await {
-        Ok(v) => v,
+    let mut guard = match open_part(&local.run_dir, target.run_id.as_str()).await {
+        Ok(g) => g,
         Err(e) => return Err(CollectError::LocalIo(classify_local(&local, &e).await?)),
     };
-    let guard = PartGuard { path: part_path };
+    let part_path = guard.path.clone();
+    let file = guard
+        .file()
+        .map_err(|e| CollectError::LocalIo(e.kind().to_string()))?;
     let mut sink = HashingSink {
         file,
         hasher: Sha256::new(),
@@ -1312,31 +1621,55 @@ pub async fn download_output_log(
     }
     .await;
     drop(sink);
-    if let Err(e) = fetched {
-        output_dir_state(&local.output_dir).await?;
-        return Err(e);
-    }
-    if offset != bytes_seen {
-        return Err(CollectError::LogShorter {
-            expected: bytes_seen,
-            got: offset,
-        });
-    }
-    if let Err(e) = volume.mark_provenance(&guard.path).await {
-        return Err(CollectError::LocalIo(classify_local(&local, &e).await?));
-    }
-    let planned = PlannedName { path, suffix: 0 };
-    let final_path = match publish(&local.run_dir, &planned, &guard.path).await {
-        Ok(p) => p,
-        Err(ReserveError::Io(e)) => {
+    // Le `.part` reste ouvert jusqu'à la publication, puis est fermé
+    // (écritures en vol attendues) et retiré.
+    let published: Result<PathBuf, CollectError> = async {
+        if let Err(e) = fetched {
+            output_dir_state(&local.output_dir).await?;
+            return Err(e);
+        }
+        if offset != bytes_seen {
+            return Err(CollectError::LogShorter {
+                expected: bytes_seen,
+                got: offset,
+            });
+        }
+        if let Err(e) = volume.mark_provenance(&part_path).await {
             return Err(CollectError::LocalIo(classify_local(&local, &e).await?));
         }
-        Err(ReserveError::Name(r)) => return Err(CollectError::LocalIo(r.to_string())),
-        Err(ReserveError::Exhausted) => {
-            return Err(CollectError::LocalIo("aucun nom libre".to_owned()));
+        let planned = PlannedName { path, suffix: 0 };
+        match publish(&local.run_dir, &planned, &part_path).await {
+            Ok(p) => Ok(p),
+            Err(ReserveError::Io(e)) => {
+                Err(CollectError::LocalIo(classify_local(&local, &e).await?))
+            }
+            Err(ReserveError::Name(r)) => Err(CollectError::LocalIo(r.to_string())),
+            Err(ReserveError::Exhausted) => {
+                Err(CollectError::LocalIo("aucun nom libre".to_owned()))
+            }
         }
-    };
+    }
+    .await;
+    guard.close().await;
     drop(guard);
+    let final_path = published?;
+    match tokio::fs::metadata(&final_path).await {
+        Ok(m) if m.len() == bytes_seen => {}
+        other => {
+            if let Err(e) = tokio::fs::remove_file(&final_path).await
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                tracing::error!(op = "output_log_download", run_id = target.run_id.as_str(), error = %e.kind(), "journal publié incohérent non retiré");
+            }
+            return Err(CollectError::LocalIo(match other {
+                Ok(m) => format!(
+                    "journal publié de {} octets, {bytes_seen} attendus",
+                    m.len()
+                ),
+                Err(e) => format!("journal publié illisible : {}", e.kind()),
+            }));
+        }
+    }
     tracing::info!(
         op = "output_log_download",
         run_id = target.run_id.as_str(),
@@ -1432,11 +1765,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join(".k.part");
         tokio::fs::write(&existing, b"verifie").await.unwrap();
-        let err = open_part(dir.path(), "k").await.unwrap_err();
+        let Err(err) = open_part(dir.path(), "k").await else {
+            panic!("un .part existant a été ouvert");
+        };
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"verifie");
-        let (path, _f) = open_part(dir.path(), "j").await.unwrap();
-        assert_eq!(path, dir.path().join(".j.part"));
+        let guard = open_part(dir.path(), "j").await.unwrap();
+        assert_eq!(guard.path, dir.path().join(".j.part"));
+        drop(guard);
+        assert!(!dir.path().join(".j.part").exists(), "retiré par la garde");
+    }
+
+    /// 2e revue du lot C : sous Windows, le `.part` ouvert ne peut être ni
+    /// supprimé ni renommé par un tiers (pas de `FILE_SHARE_DELETE`) ; la
+    /// garde le ferme puis le retire.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn partial_res_005_open_part_cannot_be_deleted_by_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = open_part(dir.path(), "k").await.unwrap();
+        let path = guard.path.clone();
+        assert!(
+            std::fs::remove_file(&path).is_err(),
+            "supprimé pendant l'écriture"
+        );
+        assert!(std::fs::rename(&path, dir.path().join("autre")).is_err());
+        drop(guard);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1458,6 +1813,7 @@ mod tests {
                 needed: 2,
                 available: 1,
             },
+            CollectError::RunBusy,
             CollectError::Gateway(GatewayError::Timeout),
             CollectError::Store(StoreError::Busy),
         ] {

@@ -210,15 +210,17 @@ fn resolve_dirs(options: &Options) -> Result<(PathBuf, PathBuf), String> {
 /// l'application ne démarre pas sans journal (10 §2). Une configuration
 /// invalide n'arrête pas le démarrage : elle est rendue comme mode dégradé
 /// (EXF-CFG-001 : seul le service concerné s'arrête).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "démarrage synchrone, avant la création de l'exécuteur tokio (ENF-CNC-005)"
-)]
 pub fn boot(args: &[String]) -> Result<Boot, String> {
     let options = parse_args(args);
     let (config_dir, data_dir) = resolve_dirs(&options)?;
     #[cfg(feature = "test-fakes")]
     check_fakes(&options.fakes)?;
+    // Exceptions limitées à chaque appel (2e revue du lot C) : démarrage
+    // synchrone, avant la création de l'exécuteur tokio.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "démarrage synchrone, avant la création de l'exécuteur tokio (ENF-CNC-005)"
+    )]
     fs::create_private_dir_all(&data_dir)
         .map_err(|e| format!("dossier de données {} : {e}", data_dir.display()))?;
     let writer = telemetry::file_writer(&data_dir.join(LOGS_DIR)).map_err(|e| e.to_string())?;
@@ -236,6 +238,10 @@ pub fn boot(args: &[String]) -> Result<Boot, String> {
         );
     }
     let mut degraded = Vec::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "démarrage synchrone, avant la création de l'exécuteur tokio (ENF-CNC-005)"
+    )]
     let loaded = config::load(&config_dir.join(CONFIG_FILE), std::env::vars());
     match &loaded {
         Ok(loaded) => handle

@@ -507,22 +507,21 @@ async fn exf_art_001_output_dir_vanishing_during_collection_is_an_explicit_error
         &p.run,
         &[("a.stl", 3, sha(b"AAA")), ("b.stl", 3, sha(b"BBB"))],
     );
-    // Le dossier de sortie est supprimé au premier octet lu de `b.stl`.
-    let vanishing = Arc::new(Hooked {
-        inner: Arc::clone(&remote.session),
-        on_download: Some((
-            "b.stl".to_owned(),
-            p.output_dir.clone(),
-            AtomicBool::new(false),
-        )),
-        fail_delete: false,
-        uploads: AtomicUsize::new(0),
-        lie_on: None,
-    });
+    // Le dossier de sortie est supprimé pendant la collecte, entre la
+    // publication de `a.stl` et l'ouverture du `.part` de `b.stl` (contrôle
+    // d'espace libre de `b.stl`, 3e appel du volume). 2e revue du lot C :
+    // sous Windows, il ne peut plus disparaître pendant qu'un `.part` est
+    // ouvert (pas de `FILE_SHARE_DELETE`) ; le déclencheur était le premier
+    // octet lu de `b.stl`.
+    let vanishing = VanishingVolume {
+        dir: p.output_dir.clone(),
+        calls: AtomicUsize::new(0),
+        at: 3,
+    };
     let app = w.launch();
     let got = app
         .svc
-        .collect_run(&*vanishing, &LocalVolume, p.run.as_str(), "t")
+        .collect_run(&*remote.session, &vanishing, p.run.as_str(), "t")
         .await
         .unwrap();
     assert_eq!(
@@ -555,6 +554,28 @@ async fn exf_art_001_output_dir_vanishing_during_collection_is_an_explicit_error
     let states: Vec<ArtifactState> = rows.iter().map(|a| a.state).collect();
     assert_eq!(states, [ArtifactState::Verified, ArtifactState::Failed]);
     World::close(store).await;
+}
+
+/// Volume réel dont le dossier de sortie disparaît au `at`-ième contrôle
+/// d'espace libre.
+struct VanishingVolume {
+    dir: PathBuf,
+    calls: AtomicUsize,
+    at: usize,
+}
+
+#[async_trait]
+impl OutputVolume for VanishingVolume {
+    async fn available_bytes(&self, dir: &Path) -> std::io::Result<u64> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            std::fs::remove_dir_all(&self.dir).unwrap();
+            return Ok(u64::MAX);
+        }
+        LocalVolume.available_bytes(dir).await
+    }
+    async fn mark_provenance(&self, path: &Path) -> std::io::Result<()> {
+        LocalVolume.mark_provenance(path).await
+    }
 }
 
 /// EXF-ART-001 : manifeste absent ou illisible → erreur explicite, jamais un
@@ -1534,7 +1555,9 @@ async fn partial_res_005_interrupted_collection_leaves_no_reserved_or_part_file(
         "fichiers laissés à l'abandon : {during:?}"
     );
     // Reprise (décision 1).
-    let rec = collect::recover_interrupted(&store, &target).await.unwrap();
+    let rec = collect::recover_interrupted(&store, &LocalVolume, &target)
+        .await
+        .unwrap();
     assert_eq!(rec.failed_artifacts, 1);
     let rows = ArtifactRepo::list_by_run(&store, &p.run).await.unwrap();
     assert_eq!(rows[0].state, ArtifactState::Failed);
@@ -2372,4 +2395,254 @@ async fn refuter_dat_004_replayed_collection_never_reports_a_vanished_or_altered
             again.all_verified()
         );
     }
+}
+
+// ------------------------------------------------------------ 2e revue du lot C
+
+/// Confirmation simulée qui accepte (accord d'envoi donné).
+struct YesDialog;
+
+#[async_trait]
+impl UserConfirm for YesDialog {
+    async fn confirm(&self, _: ConfirmRequest) -> Result<bool, ConfirmError> {
+        Ok(true)
+    }
+}
+
+/// ENF-PRIV-004 (2e revue du lot C) : un permis délivré quand le projet
+/// n'était pas `sensitive` reste périmé après le passage en `sensitive`,
+/// même si l'accord a été donné entre-temps pour un **autre** permis : seul
+/// un permis délivré sous l'accord couvre un projet sensible.
+#[tokio::test(flavor = "multi_thread")]
+async fn enf_priv_004_permit_issued_before_sensitive_stays_stale_after_consent() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    let counting = Hooked {
+        inner: Arc::clone(&remote.session),
+        on_download: None,
+        fail_delete: false,
+        uploads: AtomicUsize::new(0),
+        lie_on: None,
+    };
+    let store = w.open_store().await;
+    let old = privacy::upload_permit(&store, &NoDialog, &p.project)
+        .await
+        .unwrap();
+    assert!(!old.asked());
+    ProjectRepo::update(
+        &store,
+        &p.project,
+        ProjectPatch {
+            sensitive: Some(true),
+            ..ProjectPatch::default()
+        },
+    )
+    .await
+    .unwrap();
+    let consented = privacy::upload_permit(&store, &YesDialog, &p.project)
+        .await
+        .unwrap();
+    assert!(consented.asked(), "accord demandé puis enregistré");
+    let req = |name: &str| privacy::UploadRequest {
+        run: p.run.clone(),
+        name: name.to_owned(),
+        src: Box::new(BytesSource::new(b"pixels".to_vec())),
+        progress: Arc::new(|_| {}),
+    };
+    assert_eq!(
+        privacy::upload_with_permit(&counting, &store, &store, old, req("a.jpg"))
+            .await
+            .unwrap_err(),
+        privacy::UploadError::PermitStale
+    );
+    assert_eq!(counting.uploads.load(Ordering::SeqCst), 0);
+    privacy::upload_with_permit(&counting, &store, &store, consented, req("a.jpg"))
+        .await
+        .unwrap();
+    assert_eq!(counting.uploads.load(Ordering::SeqCst), 1);
+    World::close(store).await;
+}
+
+/// ENF-RES-005 et EXF-ART-004 (2e revue du lot C) : arrêt brutal **entre**
+/// la publication (lien dur) et la mise à jour en base. Ligne `downloading`,
+/// fichier final complet, plus de `.part`. La reprise adopte ce fichier
+/// (taille et SHA-256 du manifeste, marque reposée) : `verified`, aucune
+/// copie `x (1).bin`. Un fichier au nom final qui ne correspond pas est
+/// laissé intact (fichier de l'utilisateur possible) et l'artefact passe
+/// `failed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_res_005_crash_after_publication_adopts_the_published_copy() {
+    let w = World::new();
+    let (p, ids) = w.prepare(false, 2).await;
+    w.to_collecting(&ids[1]).await;
+    let remote = Remote::new();
+    let store = w.open_store().await;
+    let mut rows = Vec::new();
+    for run in &ids {
+        remote.put_out(run, "x.bin", b"xyz");
+        remote.manifest(run, &[("x.bin", 3, sha(b"xyz"))]);
+        let r = ArtifactRepo::record_listed(
+            &store,
+            run,
+            vec![collabview_core::repo::NewArtifact {
+                remote_path: "x.bin".to_owned(),
+                size_bytes: 3,
+                remote_sha256: Some(sha(b"xyz")),
+            }],
+        )
+        .await
+        .unwrap();
+        ArtifactRepo::update(
+            &store,
+            &r[0].id,
+            collabview_core::repo::ArtifactUpdate {
+                state: ArtifactState::Downloading,
+                local_path: None,
+                sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        rows.push(r[0].id.clone());
+    }
+    World::close(store).await;
+    let published = p.output_dir.join(p.run.as_str());
+    std::fs::create_dir_all(&published).unwrap();
+    std::fs::write(published.join("x.bin"), b"xyz").unwrap();
+    let foreign = p.output_dir.join(ids[1].as_str());
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("x.bin"), b"moi").unwrap();
+
+    let app = w.launch();
+    let got = app
+        .svc
+        .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
+        .await
+        .unwrap();
+    assert_eq!(got.failure_reason(), None, "{:?}", got.outcome);
+    assert_eq!(tree(&published), ["x.bin"], "copie adoptée, pas de doublon");
+    shut(app).await;
+    let store = w.open_store().await;
+    let a = ArtifactRepo::get(&store, &rows[0]).await.unwrap();
+    assert_eq!(a.state, ArtifactState::Verified);
+    assert_eq!(
+        a.local_path.map(PathBuf::from),
+        Some(published.join("x.bin"))
+    );
+    assert_eq!(
+        ArtifactRepo::get(&store, &rows[1]).await.unwrap().state,
+        ArtifactState::Failed,
+        "fichier qui ne correspond pas : non adopté"
+    );
+    World::close(store).await;
+    assert_eq!(std::fs::read(foreign.join("x.bin")).unwrap(), b"moi");
+}
+
+/// 2e revue du lot C : pendant qu'une collecte du run tourne (suspendue au
+/// milieu de `x.bin`), `collect_run`, la reprise et le journal complet du
+/// même run sont refusés (`COLLECTION_IN_PROGRESS` / `RunBusy`), sans rien
+/// toucher ni appliquer de verdict ; la collecte en cours finit `verified`.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_res_005_operations_on_a_run_being_collected_are_refused() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    let big = vec![7u8; 8 * 1024 * 1024 + 10];
+    remote.put_out(&p.run, "x.bin", &big);
+    remote.manifest(&p.run, &[("x.bin", big.len() as u64, sha(&big))]);
+    remote.put(&p.run, "output.log", b"journal");
+    let gated = Gated {
+        inner: Arc::clone(&remote.session),
+        name: "x.bin".to_owned(),
+        from: 8 * 1024 * 1024,
+        armed: AtomicBool::new(true),
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    };
+    let app = w.launch();
+    let target = CollectTarget {
+        run_id: p.run.clone(),
+        output_dir: p.output_dir.clone(),
+    };
+    let (first, ()) = tokio::join!(
+        app.svc
+            .collect_run(&gated, &LocalVolume, p.run.as_str(), "t"),
+        async {
+            gated.reached.notified().await;
+            let err = app
+                .svc
+                .collect_run(&*remote.session, &LocalVolume, p.run.as_str(), "t")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::CollectionInProgress);
+            let store = w.open_store().await;
+            assert_eq!(
+                collect::recover_interrupted(&store, &LocalVolume, &target)
+                    .await
+                    .unwrap_err(),
+                CollectError::RunBusy
+            );
+            assert_eq!(
+                RunRepo::get(&store, &p.run).await.unwrap().state,
+                RunState::Collecting,
+                "aucun verdict appliqué par l'appel refusé"
+            );
+            World::close(store).await;
+            assert_eq!(
+                collect::download_output_log(&*remote.session, &LocalVolume, &target, 7)
+                    .await
+                    .unwrap_err(),
+                CollectError::RunBusy
+            );
+            gated.release.notify_one();
+        }
+    );
+    let first = first.unwrap();
+    assert_eq!(first.failure_reason(), None, "{:?}", first.outcome);
+    assert_eq!(first.run.state, RunState::Succeeded);
+    assert_eq!(tree(&p.output_dir.join(p.run.as_str())), ["x.bin"]);
+    shut(app).await;
+}
+
+/// Volume réel dont la marque tronque le `.part` (contenu modifié après
+/// le contrôle d'empreinte).
+struct TruncatingVolume;
+
+#[async_trait]
+impl OutputVolume for TruncatingVolume {
+    async fn available_bytes(&self, dir: &Path) -> std::io::Result<u64> {
+        LocalVolume.available_bytes(dir).await
+    }
+    async fn mark_provenance(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(1)?;
+        LocalVolume.mark_provenance(path).await
+    }
+}
+
+/// EXF-DAT-004 et ENF-RES-005 (2e revue du lot C) : le fichier publié est
+/// recontrôlé après le lien dur ; une taille différente de celle vérifiée
+/// (contenu changé entre le contrôle et la publication) → lien retiré,
+/// artefact `failed`, aucun fichier laissé.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_dat_004_published_copy_with_wrong_size_is_rejected() {
+    let w = World::new();
+    let (p, _) = w.prepare(false, 1).await;
+    let remote = Remote::new();
+    remote.put_out(&p.run, "x.bin", b"xyz");
+    remote.manifest(&p.run, &[("x.bin", 3, sha(b"xyz"))]);
+    let app = w.launch();
+    let got = app
+        .svc
+        .collect_run(&*remote.session, &TruncatingVolume, p.run.as_str(), "t")
+        .await
+        .unwrap();
+    let a = &got.outcome.as_ref().unwrap().artifacts[0];
+    assert_eq!(a.state, ArtifactState::Failed);
+    assert_eq!(got.run.failure_reason, Some(FailureReason::DownloadError));
+    assert!(tree(&p.output_dir.join(p.run.as_str())).is_empty());
+    shut(app).await;
 }

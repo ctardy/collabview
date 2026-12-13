@@ -205,15 +205,21 @@ fn main() -> ExitCode {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "démarrage synchrone, avant la création de l'exécuteur tokio (ENF-CNC-005)"
-)]
 fn run(args: &Args) -> Result<u8, String> {
     let (config_dir, data_dir) = resolve_dirs(args)?;
+    // Exceptions limitées à chaque appel (2e revue du lot C) : démarrage
+    // synchrone, avant la création de l'exécuteur tokio.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "démarrage synchrone, avant la création de l'exécuteur tokio (ENF-CNC-005)"
+    )]
     fs::create_private_dir_all(&data_dir)
         .map_err(|e| format!("dossier de données {} : {e}", data_dir.display()))?;
     // ENF-CNC-006 : avant toute autre action (journaux, configuration, coffre).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "démarrage synchrone, avant la création de l'exécuteur tokio (ENF-CNC-005)"
+    )]
     let _lock = match instance::acquire(&data_dir) {
         Ok(l) => l,
         Err(e @ InstanceLockError::AppRunning(_)) => {
@@ -226,6 +232,10 @@ fn run(args: &Args) -> Result<u8, String> {
     let handle = telemetry::init_global(writer, config::LogLevel::Info, env!("CARGO_PKG_VERSION"))
         .map_err(|e| e.to_string())?;
     telemetry::install_panic_hook();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "démarrage synchrone, avant la création de l'exécuteur tokio (ENF-CNC-005)"
+    )]
     let loaded = config::load(&config_dir.join(CONFIG_FILE), std::env::vars());
     if let Ok(c) = &loaded {
         handle
@@ -322,11 +332,12 @@ async fn open_adapters(
 /// Coffre et points d'accès de production. Appelé seulement dans
 /// `spawn_blocking` ([`open_adapters`]).
 #[cfg(not(feature = "test-fakes"))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "appelé seulement dans spawn_blocking (open_adapters)"
-)]
 fn adapters(_test: &TestOptions) -> Result<(Arc<dyn SecretVault>, OAuthEndpoints), AdapterFailure> {
+    // Exception limitée à cet appel (2e revue du lot C).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "appelé seulement dans spawn_blocking (open_adapters)"
+    )]
     let vault = collabview_auth::KeyringVault::open()
         .map_err(|e| AdapterFailure::Vault(VaultUnavailableCause::of(&e)))?;
     Ok((Arc::new(vault), OAuthEndpoints::production()))

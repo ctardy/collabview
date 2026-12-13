@@ -319,6 +319,10 @@ error_codes! {
     /// n'est téléchargé, run `failed`/`download_error` (paramètres
     /// `needed_bytes`, `available_bytes`).
     OutputDiskFull = "OUTPUT_DISK_FULL",
+    /// Une autre opération sur les fichiers d'un run (collecte, reprise,
+    /// « télécharger de nouveau », journal complet) est en cours : rien
+    /// n'est touché, à réessayer (2e revue du lot C ; paramètre `run_id`).
+    CollectionInProgress = "COLLECTION_IN_PROGRESS",
 }
 
 /// Champ `kind` d'`AppError` (02 §4), miroir sérialisable d'[`ErrorKind`].

@@ -32,7 +32,9 @@ use collabview_core::ErrorKind;
 use collabview_core::ports::RuntimeSession;
 use collabview_core::repo::{FailureReason, ProjectRepo, Run, RunId, RunRepo, RunTransition};
 use collabview_core::state::{RunState, StateMachine as _};
-use collabview_engine::collect::{self, CollectError, CollectReport, CollectTarget, OutputVolume};
+use collabview_engine::collect::{
+    self, CollectError, CollectReport, CollectTarget, LocalVolume, OutputVolume,
+};
 use collabview_engine::privacy::{
     self, CleanupError, CleanupReport, ConsentError, StopOffer, UploadPermit,
 };
@@ -126,7 +128,9 @@ impl AppServices {
     ///
     /// # Errors
     /// `INVALID_INPUT`, `NOT_FOUND`, `ILLEGAL_TRANSITION` (run qui n'est
-    /// pas `collecting` : rien n'est lu ni écrit), `OUTPUT_DIR_MISSING`
+    /// pas `collecting` : rien n'est lu ni écrit), `COLLECTION_IN_PROGRESS`
+    /// (une autre opération sur les fichiers du run est en cours : aucun
+    /// verdict appliqué), `OUTPUT_DIR_MISSING`
     /// (projet sans dossier de sortie), erreurs de la base (lecture, ou
     /// écriture du verdict).
     pub async fn collect_run(
@@ -137,6 +141,14 @@ impl AppServices {
         cid: &str,
     ) -> Result<RunCollection, AppError> {
         let id = run_id(run, cid)?;
+        // La reprise au démarrage se termine avant toute collecte.
+        if let Err(e) = self.recover_interrupted_collections(cid).await {
+            tracing::error!(
+                request_id = cid,
+                error_code = e.code.as_str(),
+                "reprise des collectes interrompues incomplète : collecte poursuivie (elle reprend son propre run)"
+            );
+        }
         let store = self.store(cid).await?;
         let r = RunRepo::get(&*store, &id)
             .await
@@ -168,6 +180,14 @@ impl AppServices {
             output_dir: PathBuf::from(output_dir),
         };
         let outcome = collect::collect(session, &*store, volume, &target).await;
+        // Une autre opération sur ce run est en cours : elle appliquera son
+        // verdict ; rien n'est touché ici.
+        if matches!(outcome, Err(CollectError::RunBusy)) {
+            return Err(
+                AppError::new(ErrorCode::CollectionInProgress, ErrorKind::Retryable, cid)
+                    .with_param("run_id", id.as_str()),
+            );
+        }
         if let Err(e) = &outcome {
             tracing::error!(request_id = cid, run_id = id.as_str(), error = %e, "collecte des artefacts en échec");
         }
@@ -227,14 +247,23 @@ impl AppServices {
     }
 
     /// Reprise, au démarrage, des collectes interrompues (ENF-RES-005,
-    /// revue du lot C) : pour chaque run `collecting` dont le projet a un
+    /// revues du lot C) : pour chaque run `collecting` dont le projet a un
     /// dossier de sortie, `collect::recover_interrupted`. Tous les runs
-    /// sont tentés ; chaque échec est journalisé (`ERROR`).
+    /// sont tentés ; chaque échec est journalisé (`ERROR`). Faite **une
+    /// seule fois** (résultat mémorisé) ; [`AppServices::collect_run`]
+    /// l'attend avant toute collecte.
     ///
     /// # Errors
     /// Erreurs de la base à la lecture des runs ; sinon le premier échec
     /// d'une reprise, une fois toutes tentées.
     pub async fn recover_interrupted_collections(&self, cid: &str) -> Result<usize, AppError> {
+        self.collections_recovered
+            .get_or_init(|| self.recover_all_collections(cid))
+            .await
+            .clone()
+    }
+
+    async fn recover_all_collections(&self, cid: &str) -> Result<usize, AppError> {
         let store = self.store(cid).await?;
         let runs = RunRepo::list_unfinished(&*store)
             .await
@@ -257,7 +286,7 @@ impl AppServices {
                 run_id: r.id.clone(),
                 output_dir: PathBuf::from(output_dir),
             };
-            match collect::recover_interrupted(&*store, &target).await {
+            match collect::recover_interrupted(&*store, &LocalVolume, &target).await {
                 Ok(_) => recovered += 1,
                 Err(e) => {
                     tracing::error!(request_id = cid, run_id = r.id.as_str(), error = %e, "reprise de la collecte en échec");

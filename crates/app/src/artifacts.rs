@@ -63,10 +63,6 @@ pub fn is_ulid(s: &str) -> bool {
 /// # Errors
 /// `INVALID_INPUT` si le dossier du run est hors du dossier de sortie, ou
 /// si l'un des deux n'existe pas.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "bloquant : appelé dans spawn_blocking (commande reveal_artifact_dir)"
-)]
 pub fn confined_run_dir(
     output_dir: &Path,
     run_id: &str,
@@ -76,9 +72,17 @@ pub fn confined_run_dir(
     if !is_ulid(run_id) {
         return Err(refuse("run_id : ULID attendu"));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bloquant : appelé dans spawn_blocking (commande reveal_artifact_dir)"
+    )]
     let root = output_dir
         .canonicalize()
         .map_err(|e| refuse(&format!("dossier de sortie illisible : {e}")))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bloquant : appelé dans spawn_blocking (commande reveal_artifact_dir)"
+    )]
     let dir = root
         .join(run_id)
         .canonicalize()
