@@ -682,7 +682,7 @@ impl Storage {
     /// explicite (ENF-RES-005) : aucune écriture n'est tentée.
     /// Fil d'écriture de `outputs.sqlite3` : [`StoreError::ReadOnly`] en
     /// lecture seule explicite.
-    fn out_writer(&self) -> Result<&Worker, StoreError> {
+    pub(crate) fn out_writer(&self) -> Result<&Worker, StoreError> {
         if self.read_only {
             return Err(StoreError::ReadOnly { file: OUTPUTS_FILE });
         }
@@ -691,7 +691,7 @@ impl Storage {
 
     /// Lecteur de `outputs.sqlite3`, ou erreur s'il n'a pas été ouvert
     /// (lecture seule explicite sans `outputs.sqlite3` utilisable).
-    fn out_reader(&self) -> Result<&Worker, StoreError> {
+    pub(crate) fn out_reader(&self) -> Result<&Worker, StoreError> {
         self.out_r.as_ref().ok_or_else(outputs_unavailable)
     }
 

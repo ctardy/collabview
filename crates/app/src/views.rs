@@ -197,8 +197,13 @@ pub struct RuntimeView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct RuntimeListView {
-    /// Runtimes du compte.
+    /// Runtimes du compte : la page demandée, triée par identifiant
+    /// (EXF-IPC-004, jalon 5).
     pub items: Vec<RuntimeView>,
+    /// Curseur de la page suivante ; `null` sur la dernière.
+    pub next_cursor: Option<String>,
+    /// Nombre de runtimes de toute la liste (barre supérieure, EXF-UI-001).
+    pub total: u32,
     /// Heure de la lecture chez Colab (ms UTC, ENF-RES-001).
     #[cfg_attr(test, ts(type = "number"))]
     pub fetched_at: i64,

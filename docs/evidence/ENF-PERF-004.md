@@ -58,3 +58,23 @@ cargo test --locked -p collabview-app --test startup_perf -- --ignored --nocaptu
   (plancher de la minuterie Windows) en build de débogage
   (`enf_cnc_005_reads_and_executor_stay_responsive_during_massive_output_write`,
   `crates/store/tests/outputs.rs`). Ce n'est pas la mesure IPC du jalon 5.
+
+## 4. Pendant une écriture de sortie soutenue (jalon 5, lot D) : **partiel**
+
+Banc d'ENF-PERF-005 (`bench_perf_005_*`, `crates/app/tests/runs.rs`,
+release, 2026-12-12) : pendant l'écriture de 120 Mio à 2 Mio/s (plafond de
+10 Mio, troncature en continu), 2 685 appels de commandes locales lues en
+base, au niveau des **services** (sans l'aller-retour `invoke` de la
+webview) : `run_list` (page de 50), `run_get`, `run_output_page` (64 Kio),
+toutes les 50 ms.
+
+| Mesure | Valeur | Budget | État |
+|---|---|---|---|
+| p95 | **4,1 ms** | 50 ms | tenu |
+| maximum | 113,7 ms | — | un pic isolé |
+
+Partiel (arbitrage du lot D) : au lot D, la latence pendant l'écriture est
+mesurée **côté services** ; elle sera **remesurée dans la webview au lot
+B** (comme au §1), avec l'écriture de sortie réelle d'un run et l'artefact
+release instrumenté. Jusque-là, cette partie du critère n'est pas prouvée. Le surcoût de l'IPC mesuré au §1 est de
+l'ordre de 3 à 5 ms.

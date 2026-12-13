@@ -53,6 +53,7 @@ use crate::pilot_host;
 mod data;
 mod pilot;
 mod projects;
+mod runs;
 
 pub use pilot::{CloseDecision, PilotInit, PilotSink};
 
@@ -326,6 +327,8 @@ pub struct AppServices {
     pilot: pilot::PilotCell,
     /// Données locales : maintenance, récupération, suppression (jalon 4).
     data: data::DataCell,
+    /// Abonnements à la sortie des runs (jalon 5, EXF-IPC-006).
+    outputs: Arc<crate::output_hub::OutputHub>,
 }
 
 /// Verrou de l'état partagé ; empoisonné (panique d'un autre fil) : erreur
@@ -668,6 +671,7 @@ impl AppServices {
             runtimes: Mutex::new(RuntimeBook::default()),
             pilot: pilot::PilotCell::new(init.pilot),
             data: data::DataCell::default(),
+            outputs: Arc::new(crate::output_hub::OutputHub::new()),
         })
     }
 
@@ -1352,8 +1356,11 @@ impl AppServices {
         let mut items = self.runtime_views(&book, horizon, cid)?;
         drop(book);
         let (pilot, pilot_error) = self.attach_pilot(&mut items, cid)?;
+        let total = u32::try_from(items.len()).unwrap_or(u32::MAX);
         Ok(RuntimeListView {
             items,
+            next_cursor: None,
+            total,
             fetched_at: epoch_ms(fetched_at),
             stale,
             pilot,

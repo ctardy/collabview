@@ -2491,10 +2491,7 @@ fn exf_prj_003_e2e_project_without_output_dir_launch_disabled_with_reason() {
                 reasons.contains("pas de dossier de sortie"),
                 "raison absente : {reasons}"
             );
-            assert_eq!(
-                found[2],
-                json!(["OUTPUT_DIR_MISSING", "RUNS_NOT_AVAILABLE"])
-            );
+            assert_eq!(found[2], json!(["OUTPUT_DIR_MISSING"]));
         },
     );
 }

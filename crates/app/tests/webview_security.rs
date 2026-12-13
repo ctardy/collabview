@@ -120,6 +120,15 @@ const EXPECTED_PERMISSIONS: &[&str] = &[
     "allow-data-recover",
     "allow-data-export",
     "allow-data-delete-all",
+    // Jalon 5, lot D (08 §4) : runs, sortie, `GuardEvent`.
+    "allow-run-list",
+    "allow-run-get",
+    "allow-run-start",
+    "allow-run-output-page",
+    "allow-run-output-search",
+    "allow-run-output-subscribe",
+    "allow-run-output-unsubscribe",
+    "allow-guard-event-list",
 ];
 
 fn expected_permissions() -> BTreeSet<String> {

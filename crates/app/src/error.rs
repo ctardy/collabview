@@ -308,6 +308,10 @@ error_codes! {
     /// Création refusée : suppression des données engagée ou faite
     /// (décision A du 2026-12-12, EXF-DAT-024).
     DataDeleteInProgress = "DATA_DELETE_IN_PROGRESS",
+    // --- Jalon 5, lot D : lancement (décision n° 6 du 2026-12-12) ---
+    /// Exécuteur d'un prompt `text` avec un paramètre requis sans valeur
+    /// par défaut : lancement bloqué (paramètre `param`).
+    ExecutorParamMissing = "EXECUTOR_PARAM_MISSING",
 }
 
 /// Champ `kind` d'`AppError` (02 §4), miroir sérialisable d'[`ErrorKind`].

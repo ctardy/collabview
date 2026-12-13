@@ -37,6 +37,7 @@ use crate::error::{AppError, ErrorCode};
 use crate::external::{self, OpenExternalInput, SystemOpener};
 use crate::ipc::{Call, NoInput};
 use crate::notices::{AppNotice, Notices};
+use crate::output_hub::OutputSink;
 use crate::pilot_views::{
     GuardRaiseCapInput, RuntimeCreateInput, RuntimeIdInput, RuntimeStopAllInput, StopAllView,
     UiLang, UiSetLangInput,
@@ -46,6 +47,11 @@ use crate::project_views::{
     ProjectOutputDirOutput, ProjectPage, ProjectSaveInput, ProjectView, ProjectVolumesView,
     PromptDetailView, PromptDiffInput, PromptDiffView, PromptDuplicateInput, PromptGetInput,
     PromptIdInput, PromptListInput, PromptPage, PromptSaveInput, PromptView,
+};
+use crate::run_views::{
+    GuardEventPage, OutputBatch, OutputSearchView, PageInput, RunDetailView, RunIdInput,
+    RunListInput, RunOutputPageInput, RunOutputSearchInput, RunOutputSubscribeInput,
+    RunOutputUnsubscribeInput, RunPage, RunStartInput, RunView, SubscriptionView,
 };
 use crate::services::AppServices;
 use crate::views::{
@@ -97,6 +103,14 @@ pub const COMMANDS: &[&str] = &[
     "data_recover",
     "data_export",
     "data_delete_all",
+    "run_list",
+    "run_get",
+    "run_start",
+    "run_output_page",
+    "run_output_search",
+    "run_output_subscribe",
+    "run_output_unsubscribe",
+    "guard_event_list",
 ];
 
 /// État partagé des commandes.
@@ -399,15 +413,21 @@ pub async fn catalog_get(
     call.finish(result)
 }
 
-/// `runtime_list` (lecture seule, ENF-RES-001).
+/// `runtime_list { cursor, limit }` (lecture seule, ENF-RES-001 ; page
+/// par identifiant, EXF-IPC-004, jalon 5).
 #[tauri::command]
 pub async fn runtime_list(
     state: State<'_, AppState>,
     request: Request<'_>,
 ) -> Result<RuntimeListView, AppError> {
     let call = Call::begin("runtime_list");
-    let result = match call.input::<NoInput>(request.body()) {
-        Ok(_) => state.services.runtime_list(call.request_id()).await,
+    let result = match call.input::<PageInput>(request.body()) {
+        Ok(i) => {
+            state
+                .services
+                .runtime_list_page(&i, call.request_id())
+                .await
+        }
         Err(e) => Err(e),
     };
     call.finish(result)
@@ -813,6 +833,103 @@ service_command!(
     DataRecoverOutput,
     |s, i, cid| s.data_recover(i.action, cid)
 );
+
+service_command!(
+    /// `run_list { filter, cursor, limit }` (EXF-IPC-004).
+    run_list,
+    RunListInput,
+    RunPage,
+    |s, i, cid| s.run_list(&i, cid)
+);
+service_command!(
+    /// `run_get { run_id }`.
+    run_get,
+    RunIdInput,
+    RunDetailView,
+    |s, i, cid| s.run_get(&i.run_id, cid)
+);
+service_command!(
+    /// `run_start` (EXF-RUN-001, EXF-RUN-013) : contrôles du lancement ;
+    /// moteur d'exécution au lot B (`RUNS_NOT_AVAILABLE` d'ici là).
+    run_start,
+    RunStartInput,
+    RunView,
+    |s, i, cid| s.run_launch(&i, cid)
+);
+service_command!(
+    /// `run_output_page { run_id, from_offset, max_bytes }` (ENF-PERF-009).
+    run_output_page,
+    RunOutputPageInput,
+    OutputBatch,
+    |s, i, cid| s.run_output_page(&i, cid)
+);
+service_command!(
+    /// `run_output_search { run_id, query, case_sensitive, cursor }`
+    /// (EXF-UI-009).
+    run_output_search,
+    RunOutputSearchInput,
+    OutputSearchView,
+    |s, i, cid| s.run_output_search(&i, cid)
+);
+service_command!(
+    /// `guard_event_list { cursor, limit }` (EXF-IPC-004).
+    guard_event_list,
+    PageInput,
+    GuardEventPage,
+    |s, i, cid| s.guard_event_list(&i, cid)
+);
+
+/// Canal Tauri d'une fenêtre, destination d'un abonnement à la sortie.
+struct ChannelSink(tauri::ipc::Channel<OutputBatch>);
+
+impl OutputSink for ChannelSink {
+    fn send(&self, batch: &OutputBatch) -> Result<(), String> {
+        self.0.send(batch.clone()).map_err(|e| e.to_string())
+    }
+}
+
+/// `run_output_subscribe { run_id, from_offset, channel }` (08 §4) : les
+/// lots arrivent par le canal de la fenêtre appelante, libéré à sa
+/// fermeture (EXF-IPC-006).
+#[tauri::command]
+pub async fn run_output_subscribe<R: Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<SubscriptionView, AppError> {
+    let call = Call::begin("run_output_subscribe");
+    let result = match call.input::<RunOutputSubscribeInput>(request.body()) {
+        Ok(i) => {
+            let window = webview.window().label().to_owned();
+            let sink = Arc::new(ChannelSink(i.channel.channel_on(webview)));
+            state
+                .services
+                .run_output_subscribe(&i.run_id, i.from_offset, &window, sink, call.request_id())
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    call.finish(result)
+}
+
+/// `run_output_unsubscribe { subscription_id }` (EXF-IPC-006).
+#[tauri::command]
+pub async fn run_output_unsubscribe<R: Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<(), AppError> {
+    let call = Call::begin("run_output_unsubscribe");
+    let window = webview.window().label().to_owned();
+    let result = call
+        .input::<RunOutputUnsubscribeInput>(request.body())
+        .and_then(|i| {
+            state
+                .services
+                .run_output_unsubscribe(&i.subscription_id, &window, call.request_id())
+        });
+    call.finish(result)
+}
 
 /// `data_export` : destination choisie dans le sélecteur natif de dossier
 /// ouvert par Rust, jamais un chemin venu de l'interface (EXF-DAT-024).

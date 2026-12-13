@@ -20,6 +20,7 @@ import type { Ctx } from "../state";
 import { el } from "../ui/dom";
 import { statusBadge } from "../ui/statusBadge";
 import { actionStatus, bindZone, button, pair, run, screenParts, type ActionStatus } from "./common";
+import { launchHref } from "./runs";
 
 /** Adresse de la fiche d'un projet. */
 export const projectHref = (id: string): string => `#/projects/${encodeURIComponent(id)}`;
@@ -40,15 +41,25 @@ function sensitiveBadge(ctx: Ctx, d: Disposer, host: HTMLElement): void {
 }
 
 /**
- * Bouton « Lancer » toujours désactivé au jalon 4, avec la liste des
- * raisons reliée par `aria-describedby` (EXF-PRJ-003, EXF-PRM-004).
+ * « Lancer » : désactivé avec la liste des raisons reliée par
+ * `aria-describedby` (EXF-PRJ-003, EXF-PRM-004) ; sans raison, lien vers
+ * le formulaire de lancement (jalon 5, EXF-RUN-013 ; raccourci `N`,
+ * ENF-ACC-002).
  */
-export function launchControl(ctx: Ctx, id: string, blockers: readonly ErrorCode[]): HTMLElement {
-  const reasonsId = `launch-reasons-${id}`;
-  const launch = el("button", {
-    text: ctx.t("prompt.launch"),
-    attrs: { type: "button", disabled: "", "aria-describedby": reasonsId, "data-action": "prompt.launch" },
-  });
+export function launchControl(ctx: Ctx, p: PromptView): HTMLElement {
+  const blockers: readonly ErrorCode[] = p.launch_blockers;
+  const reasonsId = `launch-reasons-${p.id}`;
+  const launch =
+    blockers.length === 0
+      ? el("a", {
+          text: ctx.t("prompt.launch"),
+          className: "button",
+          attrs: { href: launchHref(p.project_id, p.id), "data-action": "prompt.launch", "aria-keyshortcuts": "N" },
+        })
+      : el("button", {
+          text: ctx.t("prompt.launch"),
+          attrs: { type: "button", disabled: "", "aria-describedby": reasonsId, "data-action": "prompt.launch" },
+        });
   const reasons = el(
     "ul",
     { className: "launch-reasons", attrs: { id: reasonsId } },
@@ -128,7 +139,7 @@ function promptItems(ctx: Ctx, projectId: string, prompts: readonly PromptView[]
         el("a", { text: p.title, attrs: { href: promptHref(projectId, p.id) } }),
         el("span", { text: ctx.t(`prompt.kind.${p.kind}`) }),
         el("span", { text: ctx.t("prompt.version", { n: String(p.current_version) }) }),
-        launchControl(ctx, p.id, p.launch_blockers),
+        launchControl(ctx, p),
       ]),
     ),
   );

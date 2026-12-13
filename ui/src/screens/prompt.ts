@@ -154,7 +154,7 @@ function editor(ctx: Ctx, d: Disposer, projectId: string, v: PromptDetailView | 
   return [
     el("h2", { text: p.title }),
     el("p", { text: ctx.t("prompt.kind.label", { kind: ctx.t(`prompt.kind.${p.kind}`) }) }),
-    launchControl(ctx, p.id, p.launch_blockers),
+    launchControl(ctx, p),
     field(ctx, "prompt-version", "prompt.version.shown", shown),
     form,
     el("h3", { text: ctx.t("prompt.diff") }),

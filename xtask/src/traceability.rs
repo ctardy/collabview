@@ -9,7 +9,14 @@
 //!   `exf_`/`enf_`) : il ne compte pas comme preuve, pour qu'aucun jalon ne
 //!   soit déclaré livré sur une preuve partielle (décision du 2026-12-11) ;
 //! - `[ci]` : un commentaire `# req: <ID>` dans `.github/workflows/*.yml` ;
-//! - `[revue]`, `[consigné]`, `[mesure]` : `docs/evidence/<ID>.md`.
+//! - `[revue]`, `[consigné]`, `[mesure]` : `docs/evidence/<ID>.md`. Une
+//!   mesure ou une revue qui ne couvre qu'une partie du critère est rangée
+//!   dans `docs/evidence/<ID>.partial.md` : elle ne compte pas comme preuve.
+//!
+//! La matrice affiche « partielle : … » pour une exigence sans preuve qui a
+//! un test `partial_<domaine>_<n°>_*` ou un `<ID>.partial.md` (jalon 5,
+//! lot D). Le préfixe `exf_`/`enf_` étant retiré des tests partiels, un
+//! même domaine et numéro en `EXF` et en `ENF` partagent ce test partiel.
 //!
 //! Échec si une exigence DOIT d'un jalon listé dans `docs/milestones.toml`
 //! n'a pas de preuve de son type, ou si un critère n'a pas de type.
@@ -71,6 +78,9 @@ pub struct Proofs {
     pub ci_requirements: BTreeSet<String>,
     /// Identifiants ayant un fichier `docs/evidence/<ID>.md`.
     pub evidence: BTreeSet<String>,
+    /// Identifiants ayant un fichier `docs/evidence/<ID>.partial.md` :
+    /// mesure ou revue partielle, affichée sans compter comme preuve.
+    pub partial_evidence: BTreeSet<String>,
 }
 
 /// Ligne de la matrice.
@@ -80,6 +90,9 @@ pub struct Row {
     pub requirement: Requirement,
     /// Preuve trouvée (description), s'il y en a une.
     pub proof: Option<String>,
+    /// Preuve partielle (`partial_*`, `<ID>.partial.md`) : affichée dans la
+    /// matrice, jamais comptée comme preuve.
+    pub partial: Option<String>,
 }
 
 /// Résultat complet.
@@ -264,6 +277,25 @@ fn find_proof(r: &Requirement, t: ProofType, proofs: &Proofs) -> Option<String> 
     }
 }
 
+/// Preuve partielle (affichage seulement, ne compte jamais comme preuve).
+fn find_partial(r: &Requirement, proofs: &Proofs) -> Option<String> {
+    let short = r.id.get(4..).unwrap_or_default();
+    let needle = format!("partial_{}", short.to_lowercase().replace('-', "_"));
+    let tests: Vec<&String> = proofs
+        .fn_names
+        .iter()
+        .filter(|n| n.contains(&needle))
+        .collect();
+    let mut found = Vec::new();
+    if let Some(first) = tests.first() {
+        found.push(format!("{} test(s) : {first}", tests.len()));
+    }
+    if proofs.partial_evidence.contains(&r.id) {
+        found.push(format!("docs/evidence/{}.partial.md", r.id));
+    }
+    (!found.is_empty()).then(|| format!("partielle : {}", found.join(" ; ")))
+}
+
 /// Relie chaque exigence à sa preuve et calcule les violations.
 pub fn evaluate(reqs: &[Requirement], proofs: &Proofs, delivered: &BTreeSet<u8>) -> TraceResult {
     let mut result = TraceResult {
@@ -292,6 +324,7 @@ pub fn evaluate(reqs: &[Requirement], proofs: &Proofs, delivered: &BTreeSet<u8>)
         }
         result.rows.push(Row {
             requirement: r.clone(),
+            partial: proof.is_none().then(|| find_partial(r, proofs)).flatten(),
             proof,
         });
     }
@@ -398,10 +431,16 @@ pub fn run(root: &Path) -> Result<TraceResult, ToolError> {
         &mut evidence,
         &[],
     )?;
-    proofs.evidence = evidence
+    let stems: Vec<String> = evidence
         .iter()
         .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
         .collect();
+    for stem in stems {
+        match stem.strip_suffix(".partial") {
+            Some(id) => proofs.partial_evidence.insert(id.to_owned()),
+            None => proofs.evidence.insert(stem),
+        };
+    }
 
     let delivered = parse_milestones(&read(&root.join("docs").join("milestones.toml"))?)?;
     Ok(evaluate(&reqs, &proofs, &delivered))
@@ -428,7 +467,10 @@ pub fn render(result: &TraceResult) -> String {
         let proof = if r.retired {
             "retirée".to_owned()
         } else {
-            row.proof.clone().unwrap_or_else(|| "**aucune**".to_owned())
+            row.proof
+                .clone()
+                .or_else(|| row.partial.clone())
+                .unwrap_or_else(|| "**aucune**".to_owned())
         };
         md.push_str(&format!(
             "| {} | {:?} | {} | {} | {} | {} |\n",
@@ -506,6 +548,7 @@ mod tests {
             fn_names: ["exf_rtm_003_stops_idle".to_owned()].into(),
             ci_requirements: ["ENF-SUP-002".to_owned()].into(),
             evidence: ["ENF-ARC-004".to_owned()].into(),
+            partial_evidence: BTreeSet::new(),
         };
         let reqs = [
             req("EXF-RTM-003", Level::Doit, Some(ProofType::Test), 3),
@@ -562,12 +605,37 @@ mod tests {
             fn_names: ["partial_zzz_001_calcul_pur".to_owned()].into(),
             ci_requirements: BTreeSet::new(),
             evidence: BTreeSet::new(),
+            partial_evidence: BTreeSet::new(),
         };
         assert!(find_proof(&r, ProofType::Test, &proofs).is_none());
         proofs
             .fn_names
             .insert("exf_zzz_001_critere_complet".to_owned());
         assert!(find_proof(&r, ProofType::Test, &proofs).is_some());
+    }
+
+    #[test]
+    fn enf_tst_002_partial_proof_is_shown_as_partial_never_as_proof() {
+        let test_req = req("EXF-ZZZ-001", Level::Doit, Some(ProofType::Test), 1);
+        let measure = req("ENF-ZZZ-002", Level::Doit, Some(ProofType::Mesure), 1);
+        let proofs = Proofs {
+            fn_names: ["partial_zzz_001_calcul_pur".to_owned()].into(),
+            ci_requirements: BTreeSet::new(),
+            evidence: BTreeSet::new(),
+            partial_evidence: ["ENF-ZZZ-002".to_owned()].into(),
+        };
+        let r = evaluate(&[test_req, measure], &proofs, &[1].into());
+        assert_eq!(r.violations.len(), 2, "{:#?}", r.violations);
+        assert!(r.rows.iter().all(|row| row.proof.is_none()));
+        let md = render(&r);
+        assert!(
+            md.contains("| EXF-ZZZ-001 | Doit | 1 | Test | partielle : 1 test(s) : partial_zzz_001_calcul_pur |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| ENF-ZZZ-002 | Doit | 1 | Mesure | partielle : docs/evidence/ENF-ZZZ-002.partial.md |"),
+            "{md}"
+        );
     }
 
     #[test]
@@ -628,6 +696,17 @@ mod tests {
             thm.proof.is_some(),
             "ENF-THM-001 doit être relié à ses tests Vitest"
         );
+        // Jalon 5, lot D : sortie en direct prouvée sans le faux Colab ni la
+        // webview, pagination sans les artefacts ni le service
+        // `runtime_list` → preuves partielles, jamais complètes.
+        for id in ["ENF-PERF-005", "EXF-IPC-004"] {
+            let row = r.rows.iter().find(|row| row.requirement.id == id).unwrap();
+            assert!(row.proof.is_none(), "{id} : {:?}", row.proof);
+            assert!(
+                row.partial.is_some(),
+                "{id} doit apparaître en preuve partielle"
+            );
+        }
         assert!(r.violations.is_empty(), "{:#?}", r.violations);
         let md = render(&r);
         assert!(md.contains("| EXF-DAT-001 |"), "{md}");

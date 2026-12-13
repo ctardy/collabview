@@ -31,6 +31,7 @@ export const NAV: readonly { path: string; key: string }[] = [
   { path: "gpu", key: "nav.gpu" },
   { path: "runtimes", key: "nav.runtimes" },
   { path: "projects", key: "nav.projects" },
+  { path: "runs", key: "nav.runs" },
   { path: "settings", key: "nav.settings" },
   { path: "diagnostic", key: "nav.diagnostic" },
   { path: "setup", key: "nav.setup" },

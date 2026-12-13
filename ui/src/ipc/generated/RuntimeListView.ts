@@ -8,9 +8,18 @@ import type { RuntimeView } from "./RuntimeView";
  */
 export type RuntimeListView = { 
 /**
- * Runtimes du compte.
+ * Runtimes du compte : la page demandée, triée par identifiant
+ * (EXF-IPC-004, jalon 5).
  */
 items: Array<RuntimeView>, 
+/**
+ * Curseur de la page suivante ; `null` sur la dernière.
+ */
+next_cursor: string | null, 
+/**
+ * Nombre de runtimes de toute la liste (barre supérieure, EXF-UI-001).
+ */
+total: number, 
 /**
  * Heure de la lecture chez Colab (ms UTC, ENF-RES-001).
  */

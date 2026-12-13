@@ -450,6 +450,18 @@ impl AppServices {
         self.pilot_base(cid).await?.storage(cid)
     }
 
+    /// Identifiant de cette installation (EXF-DAT-008) : runtimes admis
+    /// pour un run (07 §4.2, n° 8).
+    ///
+    /// # Errors
+    /// Base ou identifiant indisponibles.
+    pub(super) async fn installation_id(
+        &self,
+        cid: &str,
+    ) -> Result<collabview_core::InstallationId, AppError> {
+        Ok(self.pilot_base(cid).await?.installation.clone())
+    }
+
     /// Port des confirmations natives (ENF-SEC-008).
     ///
     /// # Errors

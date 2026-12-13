@@ -129,17 +129,16 @@ pub fn blocker_code(b: LaunchBlocker) -> ErrorCode {
     }
 }
 
-/// Raisons de non-lancement d'un prompt (EXF-PRJ-003, EXF-PRM-004). Au
-/// jalon 4, les runs n'existent pas encore (jalon 5) : `RUNS_NOT_AVAILABLE`
-/// est toujours la dernière raison (décision du 2026-12-12).
+/// Raisons de non-lancement d'un prompt (EXF-PRJ-003, EXF-PRM-004).
+/// Jalon 5 (lot D) : `RUNS_NOT_AVAILABLE` n'est plus une raison affichée ;
+/// « Lancer » ouvre le formulaire et `run_start` vérifie tout puis rend
+/// `RUNS_NOT_AVAILABLE` tant que le moteur (lot B) n'est pas livré.
 #[must_use]
 pub fn launch_codes(project: &Project, prompt: &Prompt) -> Vec<ErrorCode> {
-    let mut out: Vec<ErrorCode> = prompt::launch_blockers(project, prompt)
+    prompt::launch_blockers(project, prompt)
         .into_iter()
         .map(blocker_code)
-        .collect();
-    out.push(ErrorCode::RunsNotAvailable);
-    out
+        .collect()
 }
 
 fn prompt_view(project: &Project, p: &Prompt) -> PromptView {

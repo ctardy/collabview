@@ -78,8 +78,8 @@ export function mountTopbar(parent: HTMLElement, ctx: Ctx): Mounted<null> {
     runtimes.label.textContent = ctx.t("topbar.runtimes");
     runtimes.value.textContent = valueText(ctx, s.runtimes, (r) =>
       r.stale === null
-        ? String(r.items.length)
-        : ctx.t("topbar.runtimes.stale", { count: String(r.items.length) }),
+        ? String(r.total)
+        : ctx.t("topbar.runtimes.stale", { count: String(r.total) }),
     );
     cost.label.textContent = ctx.t("topbar.cost");
     cost.value.textContent = valueText(ctx, s.usage, (u) =>

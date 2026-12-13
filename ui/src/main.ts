@@ -1,13 +1,14 @@
 // Point d'entrée de l'interface : store, coque, routeur, modes dégradés,
 // état de connexion et indicateurs permanents.
 import { listen } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import "./styles/app.css";
 import { loadAuth, loadDataStatus, loadRuntimes, setAuth } from "./data";
 import { createEvents, type Listen } from "./events";
 import { detectLang } from "./i18n/i18n";
 import { createApi, type Invoker } from "./ipc/ipc";
 import type { AuthStatus } from "./ipc/generated/AuthStatus";
+import type { OutputBatch } from "./ipc/generated/OutputBatch";
 import { createRouter } from "./router";
 import { diagnosticScreen } from "./screens/diagnostic";
 import { gpuScreen } from "./screens/gpu";
@@ -16,6 +17,7 @@ import { MARK_LOCAL, markAfterPaint, markRemoteWhenShown } from "./perf";
 import { notFoundScreen } from "./screens/notFound";
 import { projectsScreen } from "./screens/projects";
 import { promptScreen } from "./screens/prompt";
+import { launchScreen, runsScreen } from "./screens/runs";
 import { guardRecovery, RECOVERY_PATH, recoveryScreen } from "./screens/recovery";
 import { runtimesScreen } from "./screens/runtimes";
 import { settingsScreen } from "./screens/settings";
@@ -27,8 +29,8 @@ import { createStore } from "./store";
 import { DARK_QUERY } from "./theme";
 
 
-/** Compteurs exposés au build de test (EXF-UI-008) ; aucun canal de
- * sortie n'existe avant le jalon 5, d'où zéro. */
+/** Compteurs exposés au build de test (EXF-UI-008) : abonnés du store,
+ * écouteurs Tauri et canaux de sortie des runs ouverts (jalon 5). */
 export interface LeakCounters {
   storeSubscribers: number;
   tauriListeners: number;
@@ -53,6 +55,14 @@ async function start(): Promise<void> {
     events,
     clipboard: navigator.clipboard,
     now: () => Date.now(),
+    channel: (onBatch) => {
+      const c = new Channel<OutputBatch>();
+      c.onmessage = onBatch;
+      return c;
+    },
+    frame: (cb) => {
+      window.requestAnimationFrame(() => cb());
+    },
   });
   // Jalon « données distantes affichées » (ENF-PERF-001), suivi avant le
   // montage : l'accueil demande ses données dès son premier rendu. Jamais
@@ -76,6 +86,8 @@ async function start(): Promise<void> {
       { path: "runtimes", screen: runtimesScreen(ctx) },
       { path: "projects", screen: projectsScreen(ctx) },
       { path: "prompt", screen: promptScreen(ctx) },
+      { path: "runs", screen: runsScreen(ctx) },
+      { path: "launch", screen: launchScreen(ctx) },
       { path: "settings", screen: settingsScreen(ctx) },
       { path: "diagnostic", screen: diagnosticScreen(ctx) },
       { path: "setup", screen: setupScreen(ctx) },
@@ -94,7 +106,7 @@ async function start(): Promise<void> {
     window.__collabviewCounters = () => ({
       storeSubscribers: store.subscriberCount(),
       tauriListeners: events.count(),
-      outputChannels: 0,
+      outputChannels: ctx.output.count(),
     });
   }
 
