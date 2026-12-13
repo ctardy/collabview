@@ -236,7 +236,15 @@ impl RuntimeSupervisor {
             let path = path.clone();
             let progress = progress.clone();
             let src = source();
-            async move { s.upload(&path, src?, progress).await }
+            async move {
+                // Relais du décorateur (ENF-PRIV-004) : `RuntimeSession::upload`
+                // sur la session interne, atteint seulement par cette
+                // méthode, elle-même interdite hors de
+                // `privacy::upload_with_permit`.
+                #[allow(clippy::disallowed_methods)]
+                let sent = s.upload(&path, src?, progress);
+                sent.await
+            }
         })
         .await
     }

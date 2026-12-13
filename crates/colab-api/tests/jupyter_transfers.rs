@@ -10,6 +10,9 @@
 
 // ENF-ERR-001 : exception listée et justifiée (fichier de test).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// ENF-PRIV-004 : ces tests éprouvent l'envoi de l'adaptateur lui-même
+// (`RuntimeSession::upload`), sans permis : hors du code livré.
+#![allow(clippy::disallowed_methods)]
 
 mod support;
 

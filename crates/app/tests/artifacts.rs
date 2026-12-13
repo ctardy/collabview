@@ -28,9 +28,10 @@ use collabview_app::pilot_host::{
 };
 use collabview_app::services::{AppServices, Backend, PilotInit, ServicesInit};
 use collabview_colab::ClientConfig;
-use collabview_core::colab::{ConnectionInfo, RuntimeSpecKey, Shape, Variant};
+use collabview_core::colab::{ConnectionInfo, RemoteRuntime, RuntimeSpecKey, Shape, Variant};
 use collabview_core::confirm::{ConfirmError, ConfirmRequest};
 use collabview_core::cost::CuRate;
+use collabview_core::expiry::ClockSkewCell;
 use collabview_core::gateway::{
     Bytes, BytesSource, ControlReply, ControlSnippet, DownloadSink, GatewayError, KernelId,
     ProgressSink, RemoteEntry, RemotePath, UploadSource,
@@ -44,14 +45,15 @@ use collabview_core::repo::{
 };
 use collabview_core::runtime::Origin;
 use collabview_core::state::{RunState, RuntimeState};
-use collabview_core::{RuntimeId, SecretString};
+use collabview_core::{RuntimeId, RuntimeName, SecretString};
 use collabview_engine::collect::{self, CollectError, CollectTarget, LocalVolume, OutputVolume};
 use collabview_engine::config;
 use collabview_engine::privacy;
+use collabview_engine::runtime::RuntimeSupervisor;
 use collabview_store::Storage;
 use collabview_testkit::clock::SimClock;
 use collabview_testkit::fake::test_epoch;
-use collabview_testkit::pilot::MemSessions;
+use collabview_testkit::pilot::{MemColab, MemSessions};
 
 const RT: &str = "cv-abcdefgh-01kc0000000000000000000000";
 /// Hôte du faux runtime en mémoire.
@@ -1035,13 +1037,14 @@ async fn enf_priv_004_refusal_sends_nothing_and_consent_is_recorded_once() {
     let w = World::new();
     let (p, _) = w.prepare(true, 1).await;
     let remote = Remote::new();
-    let counting = Hooked {
+    let counting = Arc::new(Hooked {
         inner: Arc::clone(&remote.session),
         on_download: None,
         fail_delete: false,
         uploads: AtomicUsize::new(0),
         lie_on: None,
-    };
+    });
+    let sup = supervisor(&w, &counting);
     let app = w.launch();
     let permit = |app: &App| {
         let svc = Arc::clone(&app.svc);
@@ -1073,14 +1076,14 @@ async fn enf_priv_004_refusal_sends_nothing_and_consent_is_recorded_once() {
     let store = w.open_store().await;
     for (permit, name) in [(first, "photo.jpg"), (second, "masque.png")] {
         privacy::upload_with_permit(
-            &counting,
+            &sup,
             &store,
             &store,
             permit,
             privacy::UploadRequest {
                 run: p.run.clone(),
                 name: name.to_owned(),
-                src: Box::new(BytesSource::new(b"pixels".to_vec())),
+                source: pixels(),
                 progress: Arc::new(|_| {}),
             },
         )
@@ -1324,6 +1327,45 @@ async fn partial_priv_003_stop_offered_after_last_sensitive_run_only() {
 }
 
 // ------------------------------------------------------------ doublure
+
+/// Fabrique de sources de l'envoi : une source neuve par tentative.
+fn pixels() -> privacy::SourceFactory {
+    Box::new(|| Ok(Box::new(BytesSource::new(b"pixels".to_vec())) as Box<dyn UploadSource>))
+}
+
+/// Ouvre toujours `session` (la session qui compte les envois).
+struct OneSession(Arc<Hooked>);
+
+impl RuntimeSessionFactory for OneSession {
+    fn open(&self, _: &ConnectionInfo) -> Result<Arc<dyn RuntimeSession>, GatewayError> {
+        Ok(Arc::clone(&self.0) as Arc<dyn RuntimeSession>)
+    }
+}
+
+/// Superviseur du runtime `RT` dont la session est `session` ; jeton court
+/// valide une heure après l'heure simulée : aucun rafraîchissement.
+fn supervisor(w: &World, session: &Arc<Hooked>) -> RuntimeSupervisor {
+    RuntimeSupervisor::new(
+        RemoteRuntime {
+            name: RuntimeName::from_id(RuntimeId::parse(RT).unwrap()),
+            spec: RuntimeSpecKey {
+                variant: Variant::Gpu,
+                accelerator: "T4".to_owned(),
+                shape: Shape::Standard,
+            },
+            version: None,
+            connection: ConnectionInfo {
+                url: SecretString::new(format!("https://{HOST}.fake.colab.dev")),
+                token: SecretString::new("jeton".to_owned()),
+                expire_time: w.clock.now() + Duration::from_secs(3600),
+            },
+        },
+        Arc::new(MemColab::new(Vec::new())),
+        Arc::new(OneSession(Arc::clone(session))),
+        Arc::new(w.clock.clone()),
+        Arc::new(ClockSkewCell::new()),
+    )
+}
 
 /// Session qui délègue au faux runtime, compte les envois et injecte des
 /// pannes : suppression du dossier de sortie au premier téléchargement
@@ -1951,13 +1993,14 @@ async fn enf_priv_004_permit_is_bound_to_its_project_and_rechecked_at_upload() {
     let w = World::new();
     let (p, _) = w.prepare(false, 1).await;
     let remote = Remote::new();
-    let counting = Hooked {
+    let counting = Arc::new(Hooked {
         inner: Arc::clone(&remote.session),
         on_download: None,
         fail_delete: false,
         uploads: AtomicUsize::new(0),
         lie_on: None,
-    };
+    });
+    let sup = supervisor(&w, &counting);
     let store = w.open_store().await;
     let other = ProjectRepo::create(
         &store,
@@ -1973,13 +2016,13 @@ async fn enf_priv_004_permit_is_bound_to_its_project_and_rechecked_at_upload() {
     let req = |name: &str| privacy::UploadRequest {
         run: p.run.clone(),
         name: name.to_owned(),
-        src: Box::new(BytesSource::new(b"pixels".to_vec())),
+        source: pixels(),
         progress: Arc::new(|_| {}),
     };
     let send = |permit, name: &'static str| {
-        let (store, counting) = (&store, &counting);
+        let (store, sup) = (&store, &sup);
         let r = req(name);
-        async move { privacy::upload_with_permit(counting, store, store, permit, r).await }
+        async move { privacy::upload_with_permit(sup, store, store, permit, r).await }
     };
 
     let foreign = privacy::upload_permit(&store, &NoDialog, &other.id)
@@ -2418,13 +2461,14 @@ async fn enf_priv_004_permit_issued_before_sensitive_stays_stale_after_consent()
     let w = World::new();
     let (p, _) = w.prepare(false, 1).await;
     let remote = Remote::new();
-    let counting = Hooked {
+    let counting = Arc::new(Hooked {
         inner: Arc::clone(&remote.session),
         on_download: None,
         fail_delete: false,
         uploads: AtomicUsize::new(0),
         lie_on: None,
-    };
+    });
+    let sup = supervisor(&w, &counting);
     let store = w.open_store().await;
     let old = privacy::upload_permit(&store, &NoDialog, &p.project)
         .await
@@ -2447,17 +2491,17 @@ async fn enf_priv_004_permit_issued_before_sensitive_stays_stale_after_consent()
     let req = |name: &str| privacy::UploadRequest {
         run: p.run.clone(),
         name: name.to_owned(),
-        src: Box::new(BytesSource::new(b"pixels".to_vec())),
+        source: pixels(),
         progress: Arc::new(|_| {}),
     };
     assert_eq!(
-        privacy::upload_with_permit(&counting, &store, &store, old, req("a.jpg"))
+        privacy::upload_with_permit(&sup, &store, &store, old, req("a.jpg"))
             .await
             .unwrap_err(),
         privacy::UploadError::PermitStale
     );
     assert_eq!(counting.uploads.load(Ordering::SeqCst), 0);
-    privacy::upload_with_permit(&counting, &store, &store, consented, req("a.jpg"))
+    privacy::upload_with_permit(&sup, &store, &store, consented, req("a.jpg"))
         .await
         .unwrap();
     assert_eq!(counting.uploads.load(Ordering::SeqCst), 1);

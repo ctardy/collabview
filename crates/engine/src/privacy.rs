@@ -31,7 +31,8 @@ use collabview_core::repo::{
 };
 use collabview_core::state::StateMachine as _;
 
-use crate::collect::remote_run_dir;
+use crate::collect::{gateway_label, remote_run_dir};
+use crate::runtime::{RuntimeAccessError, RuntimeSupervisor};
 
 /// Clé i18n de la boîte d'accord d'envoi d'un projet `sensitive`
 /// (paramètre `name` : nom du projet).
@@ -131,11 +132,16 @@ pub struct UploadRequest {
     pub run: RunId,
     /// Nom du fichier : un seul composant confiné (EXF-ART-003).
     pub name: String,
-    /// Contenu.
-    pub src: Box<dyn UploadSource>,
+    /// Fabrique du contenu : appelée à chaque tentative, elle rend une
+    /// source neuve (le rejeu après un 404 à corps vide repart du morceau 1,
+    /// EXF-COL-014). Même forme que [`RuntimeSupervisor::upload`].
+    pub source: SourceFactory,
     /// Progression.
     pub progress: ProgressSink,
 }
+
+/// Fabrique de sources d'envoi : une source neuve par tentative.
+pub type SourceFactory = Box<dyn Fn() -> Result<Box<dyn UploadSource>, GatewayError> + Send + Sync>;
 
 /// Envoi refusé ou en échec (ENF-PRIV-004).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -151,26 +157,47 @@ pub enum UploadError {
     /// permis : un nouveau permis (donc l'accord) est exigé.
     #[error("permis périmé : le projet est devenu sensible")]
     PermitStale,
-    /// Envoi en échec sur le runtime.
-    #[error("runtime : {}", crate::collect::gateway_label(.0))]
-    Gateway(#[from] GatewayError),
+    /// Envoi en échec sur le runtime (après rafraîchissement du jeton et
+    /// rejeu éventuels du superviseur).
+    #[error("runtime : {}", runtime_label(.0))]
+    Runtime(#[from] RuntimeAccessError),
     /// Base.
     #[error("base : {0}")]
     Store(#[from] StoreError),
 }
 
+/// Libellé d'une [`RuntimeAccessError`] pour les journaux et les motifs :
+/// aucune chaîne lue sur le runtime ou chez Colab.
+fn runtime_label(e: &RuntimeAccessError) -> String {
+    match e {
+        RuntimeAccessError::Gateway(g) => gateway_label(g),
+        RuntimeAccessError::Refresh(c) => {
+            format!(
+                "rafraîchissement du jeton court impossible ({:?})",
+                c.kind()
+            )
+        }
+        // Heures locales et de Google seulement.
+        RuntimeAccessError::Clock(_) | RuntimeAccessError::ClockSkewTooLarge { .. } => {
+            e.to_string()
+        }
+    }
+}
+
 /// Envoi d'une entrée de run sous couvert d'un permis, qu'il consomme
 /// (ENF-PRIV-004) : le lancement d'un run (lot B) n'envoie une entrée que
-/// par cette fonction, seule exception au lint `disallowed_methods` sur
-/// `RuntimeSession::upload` (`clippy.toml`). Avant toute requête : le run
-/// doit être du projet du permis, le nom un seul composant confiné, et le
-/// projet relu ne doit pas être devenu `sensitive` sans que le permis le
-/// couvre.
+/// par cette fonction, seule exception dans le code livré au lint
+/// `disallowed_methods` sur `RuntimeSupervisor::upload` (`clippy.toml`).
+/// L'envoi passe par le superviseur : rafraîchissement du jeton court et
+/// rejeu au morceau 1 avec une source neuve (EXF-COL-010/014). Avant toute
+/// requête, une seule fois : le run doit être du projet du permis, le nom
+/// un seul composant confiné, et le projet relu ne doit pas être devenu
+/// `sensitive` sans que le permis le couvre.
 ///
 /// # Errors
 /// [`UploadError`] : refus (aucune requête au runtime), runtime, base.
 pub async fn upload_with_permit(
-    session: &dyn RuntimeSession,
+    runtime: &RuntimeSupervisor,
     projects: &dyn ProjectRepo,
     runs: &dyn RunRepo,
     permit: UploadPermit,
@@ -211,10 +238,11 @@ pub async fn upload_with_permit(
         asked = permit.asked,
         "envoi sous permis"
     );
-    // Seul appel admis de `RuntimeSession::upload` (ENF-PRIV-004) : le
-    // permis vient d'être consommé et recontrôlé ci-dessus.
+    // Seul appel admis de `RuntimeSupervisor::upload` dans le code livré
+    // (ENF-PRIV-004) : le permis vient d'être consommé et recontrôlé
+    // ci-dessus ; les rejeux du superviseur ne refont pas ces contrôles.
     #[allow(clippy::disallowed_methods)]
-    let sent = session.upload(&path, req.src, req.progress).await;
+    let sent = runtime.upload(&path, &*req.source, req.progress).await;
     Ok(sent?)
 }
 

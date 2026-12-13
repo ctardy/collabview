@@ -5,6 +5,9 @@
 //! intérêt (`tracing`, cache des points d'appel), d'où un binaire dédié.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// ENF-PRIV-004 : le test mesure l'envoi du superviseur lui-même
+// (`RuntimeSupervisor::upload`), sans permis : hors du code livré.
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 use std::time::Duration;

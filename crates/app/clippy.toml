@@ -20,6 +20,7 @@ allow-expect-in-tests = true
 disallowed-methods = [
     { path = "collabview_colab::JupyterClient::put_file", reason = "envoi direct au runtime : privacy::upload_with_permit (ENF-PRIV-004, 2e revue du lot C)" },
     { path = "collabview_core::ports::RuntimeSession::upload", reason = "envoi sous permis : privacy::upload_with_permit (ENF-PRIV-004, revue du lot C)" },
+    { path = "collabview_engine::runtime::RuntimeSupervisor::upload", reason = "envoi sous permis : privacy::upload_with_permit (ENF-PRIV-004, fusion du lot A)" },
     { path = "std::thread::sleep", reason = "bloque un fil de l'exécuteur : tokio::time::sleep (ENF-CNC-005)" },
     { path = "std::fs::read", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },
     { path = "std::fs::read_to_string", reason = "I/O bloquante : spawn_blocking (ENF-CNC-005)" },

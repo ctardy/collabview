@@ -5,6 +5,9 @@
 //! poignée de main de la WebSocket (décisions D1 et D4 du 2026-12-12).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// ENF-PRIV-004 : ces tests éprouvent l'envoi du superviseur lui-même
+// (`RuntimeSupervisor::upload`), sans permis : hors du code livré.
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

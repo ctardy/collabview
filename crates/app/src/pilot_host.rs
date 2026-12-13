@@ -662,7 +662,7 @@ mod tests {
                 .map(|n| ((*n).to_owned(), format!("<{n}>")))
                 .collect()
         };
-        let cases: [(&str, Vec<(String, String)>); 13] = [
+        let cases: [(&str, Vec<(String, String)>); 14] = [
             (
                 "confirm.runtime_create_expensive",
                 p(&[
