@@ -7,7 +7,7 @@ Les budgets ci-dessous sont des **valeurs provisoires**. Ils sont mesurés au ja
 Protocole (objection B-13) :
 - **Où** : les runners CI de GitHub, dont le type exact (nombre de vCPU, mémoire) est noté dans chaque résultat, plus une mesure manuelle sur un poste réel par OS au jalon 7. Les budgets de latence s'appliquent au runner, pas à une « machine de référence » abstraite.
 - **Combien** : 5 répétitions ; on retient la médiane ; un résultat est en échec s'il dépasse le budget de plus de 10 %.
-- **Quoi** : artefact « release instrumenté » (ENF-TST-010 : profil `release` + `test-fakes`, jamais publié), faux Colab avec 100 ms de latence simulée. Les tailles de binaire et de paquet (ENF-PERF-003) sont mesurées, elles, sur les artefacts publiés.
+- **Quoi** : artefact « release instrumenté » (ENF-TST-010 : profil `release` + `test-fakes`, jamais publié), faux Colab avec 100 ms de latence simulée.
 - **Mémoire** : RSS du processus principal ; « webview comprise » = somme des processus enfants (Windows, Linux) ou des processus WebKit dont le processus responsable est l'application (macOS, outil de mesure documenté au jalon 1). Si la mesure macOS n'est pas fiable, le budget est marqué « non mesuré » pour macOS, et non supposé tenu.
 
 ## 2. Budgets
@@ -16,7 +16,7 @@ Protocole (objection B-13) :
 |---|---|---|---|---|
 | ENF-PERF-001 | DOIT | Démarrage à froid jusqu'au premier écran interactif (données locales affichées) ≤ 2 s ; données distantes affichées ≤ 4 s. | [mesure] Test de démarrage instrumenté (horodatage du premier rendu), médiane de 5 lancements. | 2 |
 | ENF-PERF-002 | DOIT | Mémoire du processus principal (hors processus de la webview) ≤ 80 Mio au repos après 1 h ; ensemble processus webview compris ≤ 350 Mio. | [mesure] Mesure RSS par OS en CI nocturne. | 7 |
-| ENF-PERF-003 | DOIT | Taille de l'installateur ≤ 25 Mio par plateforme ; binaire principal ≤ 20 Mio. | [ci] Vérification dans le workflow de release (échec si dépassé). Budget révisé par format au jalon 1 (ENF-PERF-011) : l'AppImage, qui embarque WebKitGTK, a son propre budget, et `collabview-cli` est compté. | 7 |
+| ENF-PERF-003 | DOIT | **Retirée le 2026-12-13** ([ADR-011](adr/ADR-011-pas-de-budget-de-taille.md)) : le porteur du projet ne fixe aucun budget de taille, ni au binaire ni à l'installateur. Sans remplaçante. | — | 7 |
 | ENF-PERF-004 | DOIT | Latence IPC des commandes locales (sans appel réseau) p95 ≤ 50 ms, y compris pendant une écriture de sortie soutenue. | [mesure] Banc d'essai automatisé. **Critère découpé par jalon (décision du 2026-12-12)** : **jalon 4** : p95 des commandes locales, base comprise (`notice_list`, `settings_get`, `auth_status`, `project_list`, `data_status`), mesuré dans la webview sur l'artefact release instrumenté (`docs/evidence/ENF-PERF-004.md`) ; la partie « pendant une écriture de sortie soutenue » est mesurée au **jalon 5**, quand les runs écrivent leur sortie (au jalon 4, aucune commande n'en écrit ; la réactivité pendant une écriture massive dans `outputs.sqlite3` est couverte par ENF-CNC-005). | 4 |
 | ENF-PERF-005 | DOIT | Sortie en direct : 2 Mio/s soutenus pendant 60 s **sans perte jusqu'au plafond de conservation** (EXF-DAT-020) ; au-delà, troncature définie par EXF-RUN-014. Pas de croissance mémoire non bornée ; si l'interface consomme moins vite, les lots sont fusionnés (back-pressure) et l'interface affiche « sortie accélérée » au lieu de bloquer. | [mesure] Banc : générateur de 120 Mio sur faux Colab avec plafond de 10 Mio → 10 Mio conservés, un seul marqueur `gap` cohérent, mémoire stable ± 20 Mio. | 5 |
 | ENF-PERF-006 | DOIT | Interface fluide pendant le flux : réponse à une interaction ≤ 100 ms ; au plus 2 000 lignes dans le DOM. | [test] Test e2e avec mesure `performance.now()`. | 5 |
@@ -33,4 +33,4 @@ Protocole (objection B-13) :
 - **Pagination par curseur** (clé `created_at, id`), jamais par décalage.
 - **Caches courts** : abonnement et types de runtime 10 min, invalidés par l'action « actualiser ».
 - **Écritures groupées** : morceaux de sortie insérés par transaction toutes les 500 ms au plus.
-- **Profil de build** (pratique LockNote) : `lto = true`, `codegen-units = 1`, `strip = true`, `opt-level = 3` (et non `"z"` : la priorité est la latence, la taille reste sous budget ; à remesurer).
+- **Profil de build** (pratique LockNote) : `lto = true`, `codegen-units = 1`, `strip = true`, `opt-level = 3` (et non `"z"` : la priorité est la latence ; la taille n'a pas de budget, ADR-011).

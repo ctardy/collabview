@@ -125,7 +125,8 @@ fs4 = { version = "1.1.1", default-features = false }
 # "alloc" pour encoder vers une `String` ; pas de "std" (inutile).
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # WebSocket du noyau Jupyter (EXF-COL-007, jalon 5, lot A) : choix de la
-# dépendance la plus légère (budget ENF-PERF-003 dépassé). Aucune
+# dépendance la plus légère (budget de taille ENF-PERF-003, retiré depuis
+# par l'ADR-011). Aucune
 # bibliothèque WebSocket (tokio-tungstenite et ses dépendances : tungstenite,
 # rand 0.9, utf-8…) : la poignée de main passe par le client HTTP unique
 # (`reqwest::Response::upgrade`, même TLS, même garde réseau, ENF-ARC-005)
@@ -255,7 +256,7 @@ unused_result_ok = "deny"
 await_holding_lock = "deny"
 
 # Profil de build de 11 §3 (pratique LockNote), ajouté au jalon 5, lot A
-# (2026-12-12) : taille et latence du binaire publié (ENF-PERF-003).
+# (2026-12-12) : latence du binaire publié (aucun budget de taille, ADR-011).
 # `opt-level = 3` et non "z" (11 §3 : la priorité est la latence).
 # `panic` reste "unwind" (défaut) : le pilotage rattrape la panique d'une
 # tâche (`JoinError::is_panic`, `TaskFailure`) et le crochet d'ENF-ERR-004

@@ -21,7 +21,8 @@
 //!   superviseur traite (décision D1 du 2026-12-12). Aucune nouvelle
 //!   tentative ici dans les deux cas (décision D4).
 //!
-//! Choix de dépendance (budget de taille ENF-PERF-003) : la poignée de main
+//! Choix de dépendance (fait sous le budget de taille ENF-PERF-003, retiré
+//! depuis par l'ADR-011) : la poignée de main
 //! passe par le client HTTP unique (`reqwest::Response::upgrade`, même TLS
 //! et même garde réseau, ENF-ARC-005) ; le tramage RFC 6455 du client
 //! (trames masquées, fragments, `ping`/`pong`, fermeture) est écrit ici,

@@ -217,10 +217,8 @@ jobs:
 
   # Le binaire release ne doit jamais contenir les doublures de test.
   # Windows : seule cible livrée pour le moment (00-index §9).
-  # Le même build mesure la taille des binaires publiés (ENF-PERF-003,
-  # budget de docs/perf-budgets.md : ≤ 20 Mio chacun, échec au-delà ;
-  # contrôle avancé du jalon 7 au jalon 5, lot A, décision du 2026-12-13).
-  # req: ENF-TST-004, ENF-PERF-003
+  # Aucun budget de taille (ENF-PERF-003 retirée, ADR-011).
+  # req: ENF-TST-004
   release-features:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
@@ -244,19 +242,6 @@ jobs:
           npm run build
       - name: Build release
         run: cargo build --release --locked -p collabview-cli -p collabview-app
-      - name: Taille des binaires release (ENF-PERF-003, ≤ 20 Mio chacun)
-        shell: bash
-        run: |
-          set -euo pipefail
-          max=$((20 * 1024 * 1024))
-          for bin in collabview-app collabview-cli; do
-            size=$(stat -c %s "target/release/$bin.exe")
-            echo "$bin.exe : $size octets (budget $max)"
-            if [ "$size" -gt "$max" ]; then
-              echo "::error::$bin.exe dépasse le budget ENF-PERF-003 : $size > $max octets"
-              exit 1
-            fi
-          done
       - name: Absence de la fonctionnalité test-fakes
         shell: bash
         # Arêtes normales et de build seulement : les dev-dependencies

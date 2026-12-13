@@ -23,7 +23,7 @@ Date : 2026-12-11. Version : **v0.6** (v0.5 + constats réels de l'étape 0, rep
 | [13-livraison-mise-a-jour](13-livraison-mise-a-jour.md) | Paquets, signature, `SHA256SUMS` Ed25519, mise à jour, release |
 | [14-recette-figurine](14-recette-figurine.md) | Premier cas réel (image → 3D), générique |
 | [15-publication-open-source](15-publication-open-source.md) | Préparation à l'open source : rien de personnel, licence, fichiers, signature |
-| [adr/](adr/) | ADR-001 à ADR-007 (décisions prises), ADR-009 (décidée le 2026-12-11), ADR-008 (décidée sous condition de l'essai EXF-VAL-008), ADR-010 (décidée le 2026-12-12 : isolation non activée) |
+| [adr/](adr/) | ADR-001 à ADR-007 (décisions prises), ADR-009 (décidée le 2026-12-11), ADR-008 (décidée sous condition de l'essai EXF-VAL-008), ADR-010 (décidée le 2026-12-12 : isolation non activée), ADR-011 (décidée le 2026-12-13 : aucun budget de taille) |
 | [revues/](revues/) | Rapports des challengers et réponses (`passe-1-reponses.md`) |
 
 Découpage : un document par préoccupation, pour que chaque relecteur puisse contester un sujet sans lire le reste. Le document 15 est séparé de 13 parce que l'open source touche aussi l'authentification, la sécurité et la gouvernance.

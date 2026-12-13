@@ -21,7 +21,8 @@ est marqué « à mesurer au jalon N », jamais estimé.
     `runtimes.list` au repos ;
   - `crates/store/tests/perf.rs` : ouverture et migrations de la base,
     page de 50 runs sur 100 000 (ENF-PERF-007, anticipée) ;
-  - taille du binaire publié : commande citée dans `docs/perf-budgets.md`.
+  - taille du binaire publié : commande citée dans `docs/perf-budgets.md`
+    (information seulement, ENF-PERF-003 retirée par l'ADR-011).
 
 ## Limites consignées
 
