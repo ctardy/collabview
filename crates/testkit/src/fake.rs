@@ -52,6 +52,7 @@ use crate::clock::SimClock;
 use crate::contract::pinned;
 use crate::exec::{ExecHandler, ExecOutcome, ExecRequest, RuntimeFiles, SharedExecHandler};
 use crate::jupyter_contract::{JupyterRoute, observed};
+use crate::ws::{Incoming as WsIn, ServerWs};
 
 /// Jeton OAuth accepté par défaut.
 pub const DEFAULT_ACCESS_TOKEN: &str = "jeton-oauth-factice-1";
@@ -98,6 +99,14 @@ pub enum Route {
     ContentsDelete,
     /// `GET {url}/files/{chemin}`.
     FilesGet,
+    /// `POST {url}/api/kernels` (jalon 5, lot A).
+    KernelsCreate,
+    /// `GET {url}/api/kernels/{id}` : jamais appelé par le client ; servi
+    /// pour reproduire le 500 constaté juste après une fermeture de
+    /// WebSocket (04 §3.1).
+    KernelGet,
+    /// Poignée de main `GET {url}/api/kernels/{id}/channels` (WebSocket).
+    KernelChannels,
 }
 
 impl Route {
@@ -109,6 +118,9 @@ impl Route {
                 | Self::ContentsPut
                 | Self::ContentsDelete
                 | Self::FilesGet
+                | Self::KernelsCreate
+                | Self::KernelGet
+                | Self::KernelChannels
         )
     }
 
@@ -133,8 +145,31 @@ impl Route {
             JupyterRoute::ContentsPut => Self::ContentsPut,
             JupyterRoute::ContentsDelete => Self::ContentsDelete,
             JupyterRoute::FilesGet => Self::FilesGet,
+            JupyterRoute::KernelsCreate => Self::KernelsCreate,
+            JupyterRoute::KernelGet => Self::KernelGet,
+            JupyterRoute::KernelChannels => Self::KernelChannels,
         }
     }
+}
+
+/// Délai pendant lequel `GET /api/kernels/{id}` répond 500 après la
+/// fermeture d'une WebSocket du noyau (constaté : 500 juste après, 200
+/// cinq secondes après une réussite, CONNAISSANCES), à l'heure simulée.
+pub const KERNEL_GET_500_AFTER_CLOSE: Duration = Duration::from_secs(5);
+
+/// Message reçu par la WebSocket du faux noyau.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelMessage {
+    /// Runtime.
+    pub runtime_id: String,
+    /// Noyau.
+    pub kernel_id: String,
+    /// Numéro de la connexion WebSocket (1, 2, … dans l'ordre d'ouverture).
+    pub connection: u64,
+    /// `header.msg_type` (`kernel_info_request`, `execute_request`).
+    pub msg_type: String,
+    /// `content.code` d'un `execute_request`.
+    pub code: Option<String>,
 }
 
 /// Panne scriptée, appliquée à la prochaine requête d'une route.
@@ -170,6 +205,21 @@ pub enum Fault {
     RawBody(String),
     /// Runtime : 404 corps vide, comme un jeton du proxy refusé.
     ProxyNotFound,
+    /// WebSocket du noyau (`KernelChannels`) : poignée de main acceptée,
+    /// puis connexion coupée à la réception de `kernel_info_request`, sans
+    /// réponse (coupure **avant** l'envoi d'`execute_request`, constatée
+    /// juste après `POST /api/kernels`, 04 §3.1).
+    WsCutBeforeKernelInfoReply,
+    /// Requête traitée, réponse envoyée avec son `Content-Length` complet
+    /// mais seulement les `keep` premiers octets du corps, puis connexion
+    /// fermée : coupure au milieu d'un flux (04 §8).
+    TruncatedBody {
+        /// Octets du corps envoyés avant la coupure.
+        keep: usize,
+    },
+    /// Réponse 206 avec ce corps exact, sans `Content-Range` (en-tête non
+    /// relevé à travers le proxy) : ex. un corps plus long que la plage.
+    Raw206(Vec<u8>),
 }
 
 /// Refus programmé de la prochaine création.
@@ -228,6 +278,9 @@ struct FakeRuntime {
     tokens: Vec<(String, UtcDateTime)>,
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
+    /// Noyaux : identifiant → heure (simulée) de la dernière fermeture
+    /// d'une WebSocket.
+    kernels: BTreeMap<String, Option<UtcDateTime>>,
 }
 
 impl RuntimeFiles for FakeRuntime {
@@ -307,6 +360,12 @@ struct State {
     list_next_page_token: Option<String>,
     /// Exécution simulée des extraits de contrôle (jalon 5, lot A0).
     exec_handler: Option<SharedExecHandler>,
+    /// Compteur des noyaux créés (identifiants de forme UUID).
+    next_kernel: u64,
+    /// Compteur des connexions WebSocket acceptées.
+    next_ws_conn: u64,
+    /// Messages reçus par les WebSocket des noyaux.
+    kernel_messages: Vec<KernelMessage>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -392,6 +451,9 @@ impl FakeColab {
             port: addr.port(),
             list_next_page_token: None,
             exec_handler: None,
+            next_kernel: 1,
+            next_ws_conn: 1,
+            kernel_messages: Vec::new(),
         }));
         let shared = state.clone();
         let task = tokio::spawn(async move {
@@ -411,14 +473,21 @@ impl FakeColab {
                 tokio::spawn(async move {
                     let service = service_fn(move |req| {
                         let st = st.clone();
-                        async move { handle(st.clone(), req).await.map(|r| with_date(&st, r)) }
+                        async move {
+                            match handle(st.clone(), req).await {
+                                Ok(r) => Ok(to_wire(with_date(&st, r)).await),
+                                Err(e) => Err(e),
+                            }
+                        }
                     });
                     // Une connexion fermée par une panne scriptée est voulue.
                     // En-tête `Date` posé par `with_date` seulement (hyper ne
                     // l'ajoute pas : `omit_date_header` doit l'omettre).
+                    // `with_upgrades` : WebSocket du faux noyau (lot A).
                     if let Err(e) = http1::Builder::new()
                         .auto_date_header(false)
                         .serve_connection(TokioIo::new(stream), service)
+                        .with_upgrades()
                         .await
                     {
                         drop(e);
@@ -595,6 +664,11 @@ impl FakeColab {
         lock(&self.state).log.clone()
     }
 
+    /// Oublie les requêtes reçues (bancs à gros corps : ENF-PERF-008).
+    pub fn clear_requests(&self) {
+        lock(&self.state).log.clear();
+    }
+
     /// Requêtes conformes reçues pour une route.
     #[must_use]
     pub fn requests_for(&self, route: Route) -> Vec<Recorded> {
@@ -662,6 +736,39 @@ impl FakeColab {
         Some(handler.0.execute(&req, rt))
     }
 
+    /// Messages reçus par les WebSocket des faux noyaux, dans l'ordre.
+    #[must_use]
+    pub fn kernel_messages(&self) -> Vec<KernelMessage> {
+        lock(&self.state).kernel_messages.clone()
+    }
+
+    /// `execute_request` reçus, dans l'ordre.
+    #[must_use]
+    pub fn execute_requests(&self) -> Vec<KernelMessage> {
+        self.kernel_messages()
+            .into_iter()
+            .filter(|m| m.msg_type == "execute_request")
+            .collect()
+    }
+
+    /// Noyaux existants d'un runtime.
+    #[must_use]
+    pub fn kernels(&self, runtime_id: &str) -> Vec<String> {
+        lock(&self.state)
+            .runtimes
+            .get(runtime_id)
+            .map(|r| r.kernels.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Supprime un noyau (comme un redémarrage du serveur Jupyter) : la
+    /// poignée de main suivante sur lui répond 404 (corps HTML).
+    pub fn remove_kernel(&self, runtime_id: &str, kernel_id: &str) {
+        if let Some(rt) = lock(&self.state).runtimes.get_mut(runtime_id) {
+            rt.kernels.remove(kernel_id);
+        }
+    }
+
     /// Le runtime existe-t-il encore ?
     #[must_use]
     pub fn has_runtime(&self, runtime_id: &str) -> bool {
@@ -696,6 +803,7 @@ fn new_runtime(spec: Value, version: Option<String>) -> FakeRuntime {
         tokens: Vec::new(),
         files: BTreeMap::new(),
         dirs: BTreeSet::from([String::new(), "content".to_owned(), "tmp".to_owned()]),
+        kernels: BTreeMap::new(),
     }
 }
 
@@ -872,7 +980,13 @@ impl Drop for InFlight {
     }
 }
 
-async fn handle(state: Shared, req: Request<Incoming>) -> Result<Resp, Closed> {
+async fn handle(state: Shared, mut req: Request<Incoming>) -> Result<Resp, Closed> {
+    // Promotion WebSocket (faux noyau) : à prendre avant de défaire la requête.
+    let on_upgrade = req
+        .headers()
+        .get(hyper::header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        .then(|| hyper::upgrade::on(&mut req));
     let (parts, body) = req.into_parts();
     let Ok(body) = body.collect().await.map(|b| b.to_bytes().to_vec()) else {
         return Err(Closed);
@@ -901,12 +1015,7 @@ async fn handle(state: Shared, req: Request<Incoming>) -> Result<Resp, Closed> {
     let (route, runtime) = if let Some(rest) = path.strip_prefix(RUNTIME_PREFIX) {
         let (id, sub) = rest.split_once('/').map_or((rest, ""), |(a, b)| (a, b));
         let sub = format!("/{sub}");
-        if !query.is_empty() {
-            let detail = format!("{method} {sub} : paramètres de requête non observés");
-            lock(&state).violations.push(detail.clone());
-            return Ok(response(400, Some("text/plain"), detail.into_bytes()));
-        }
-        match observed().check(&method, &sub, header("range").as_deref(), &body) {
+        match observed().check(&method, &sub, &query, header("range").as_deref(), &body) {
             Ok(r) => (
                 Route::from_jupyter(r),
                 Some((id.to_owned(), decode_percent(&sub))),
@@ -981,7 +1090,14 @@ async fn handle(state: Shared, req: Request<Incoming>) -> Result<Resp, Closed> {
         tokio::time::sleep(l).await;
     }
     let mut lose_response = false;
+    let mut cut_before_info = false;
+    let mut truncate: Option<usize> = None;
     match fault {
+        Some(Fault::WsCutBeforeKernelInfoReply) => cut_before_info = true,
+        Some(Fault::TruncatedBody { keep }) => truncate = Some(keep),
+        Some(Fault::Raw206(b)) => {
+            return Ok(response(206, Some("application/octet-stream"), b));
+        }
         Some(Fault::Delay(d)) => tokio::time::sleep(d).await,
         Some(Fault::CloseConnection) => return Err(Closed),
         Some(Fault::ResponseLost) => lose_response = true,
@@ -1027,6 +1143,20 @@ async fn handle(state: Shared, req: Request<Incoming>) -> Result<Resp, Closed> {
     }
 
     let resp = match runtime {
+        Some((id, sub)) if route == Route::KernelChannels => {
+            let ws = WsHandshake {
+                runtime_id: &id,
+                sub: &sub,
+                headers: &headers,
+                query: &query,
+                cut_before_info,
+            };
+            kernel_channels(&state, &ws, on_upgrade)
+        }
+        Some((id, sub)) if matches!(route, Route::KernelsCreate | Route::KernelGet) => {
+            let token = header(&observed().token_header.to_ascii_lowercase());
+            kernels_rest(&state, route, &id, &sub, token.as_deref())
+        }
         Some((id, sub)) => {
             let token = header(&observed().token_header.to_ascii_lowercase());
             jupyter(
@@ -1061,7 +1191,66 @@ async fn handle(state: Shared, req: Request<Incoming>) -> Result<Resp, Closed> {
             }
         }
     };
-    if lose_response { Err(Closed) } else { Ok(resp) }
+    if lose_response {
+        return Err(Closed);
+    }
+    let mut resp = resp;
+    if let Some(keep) = truncate {
+        resp.extensions_mut().insert(Truncate(keep));
+    }
+    Ok(resp)
+}
+
+/// Marque d'une réponse à tronquer sur le fil ([`Fault::TruncatedBody`]).
+#[derive(Debug, Clone, Copy)]
+struct Truncate(usize);
+
+/// Corps envoyé sur le fil : complet, ou tronqué (taille annoncée complète,
+/// puis erreur après `data` : hyper coupe la connexion au milieu du flux).
+enum WireBody {
+    Full(Full<Bytes>),
+    Truncated { data: Option<Bytes>, declared: u64 },
+}
+
+impl hyper::body::Body for WireBody {
+    type Data = Bytes;
+    type Error = Closed;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Closed>>> {
+        match self.get_mut() {
+            Self::Full(f) => std::pin::Pin::new(f)
+                .poll_frame(cx)
+                .map(|o| o.map(|r| r.map_err(|e| match e {}))),
+            Self::Truncated { data, .. } => std::task::Poll::Ready(Some(
+                data.take().map(hyper::body::Frame::data).ok_or(Closed),
+            )),
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Full(f) => f.size_hint(),
+            Self::Truncated { declared, .. } => hyper::body::SizeHint::with_exact(*declared),
+        }
+    }
+}
+
+/// Réponse prête pour le fil (tronquée si marquée).
+async fn to_wire(resp: Resp) -> Response<WireBody> {
+    let (parts, body) = resp.into_parts();
+    let Some(Truncate(keep)) = parts.extensions.get::<Truncate>().copied() else {
+        return Response::from_parts(parts, WireBody::Full(body));
+    };
+    let full = match body.collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => match e {},
+    };
+    let declared = u64::try_from(full.len()).unwrap_or(u64::MAX);
+    let data = Some(full.slice(..keep.min(full.len())));
+    Response::from_parts(parts, WireBody::Truncated { data, declared })
 }
 
 fn last_segment(path: &str) -> String {
@@ -1382,6 +1571,409 @@ fn jupyter(
             }
         }
         _ => response(500, None, Vec::new()),
+    }
+}
+
+fn token_ok(rt: &FakeRuntime, token: Option<&str>, now: UtcDateTime) -> bool {
+    token.is_some_and(|t| rt.tokens.iter().any(|(k, exp)| k == t && *exp > now))
+}
+
+/// Identifiant de noyau de forme UUID (comme Jupyter).
+fn kernel_uuid(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
+
+/// `POST /api/kernels` et `GET /api/kernels/{id}` (standard Jupyter ;
+/// 500 juste après la fermeture d'une WebSocket, constaté le 2026-12-11).
+fn kernels_rest(state: &Shared, route: Route, id: &str, sub: &str, token: Option<&str>) -> Resp {
+    let mut s = lock(state);
+    let now = server_now(&s);
+    let n = s.next_kernel;
+    let Some(rt) = s.runtimes.get_mut(id) else {
+        return response(404, None, Vec::new());
+    };
+    if !token_ok(rt, token, now) {
+        return response(404, None, Vec::new());
+    }
+    match route {
+        Route::KernelsCreate => {
+            let kid = kernel_uuid(n);
+            rt.kernels.insert(kid.clone(), None);
+            s.next_kernel += 1;
+            json_response(
+                201,
+                &json!({"id": kid, "name": "python3", "last_activity": format_time(now), "execution_state": "starting", "connections": 0}),
+            )
+        }
+        Route::KernelGet => {
+            let kid = sub.trim_start_matches("/api/kernels/");
+            match rt.kernels.get(kid) {
+                None => html_404(),
+                Some(Some(closed)) if now < *closed + KERNEL_GET_500_AFTER_CLOSE => {
+                    response(500, None, Vec::new())
+                }
+                Some(_) => json_response(
+                    200,
+                    &json!({"id": kid, "name": "python3", "last_activity": format_time(now), "execution_state": "idle", "connections": 0}),
+                ),
+            }
+        }
+        _ => response(500, None, Vec::new()),
+    }
+}
+
+/// Poignée de main reçue sur `/api/kernels/{id}/channels`.
+struct WsHandshake<'a> {
+    runtime_id: &'a str,
+    sub: &'a str,
+    headers: &'a [(String, String)],
+    query: &'a [(String, String)],
+    cut_before_info: bool,
+}
+
+/// Poignée de main de la WebSocket du faux noyau. Contrôles d'EXF-COL-007
+/// (écart = violation) : aucun sous-protocole, jeton du proxy en en-tête
+/// **et** en paramètre, version 13, clé présente. Jeton refusé : 404 corps
+/// vide ; noyau inconnu : 404 HTML de Jupyter.
+fn kernel_channels(
+    state: &Shared,
+    ws: &WsHandshake<'_>,
+    on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+) -> Resp {
+    let h = |n: &str| {
+        ws.headers
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.as_str())
+    };
+    let header_token = h(&observed().token_header.to_ascii_lowercase());
+    let param_token = ws
+        .query
+        .iter()
+        .find(|(k, _)| k == "colab-runtime-proxy-token")
+        .map(|(_, v)| v.as_str());
+    let mut problems = Vec::new();
+    if h("sec-websocket-protocol").is_some() {
+        problems.push("poignée de main avec un sous-protocole (refusé par le proxy, 04 §3.1)");
+    }
+    if header_token.is_none() {
+        problems
+            .push("jeton du proxy absent de l'en-tête (en-tête et paramètre exigés, EXF-COL-007)");
+    }
+    if header_token != param_token {
+        problems.push("jeton du proxy différent entre l'en-tête et le paramètre");
+    }
+    if h("sec-websocket-version") != Some("13") {
+        problems.push("Sec-WebSocket-Version 13 attendu");
+    }
+    if !h("connection").is_some_and(|c| c.to_ascii_lowercase().contains("upgrade")) {
+        problems.push("Connection: Upgrade attendu");
+    }
+    let key = h("sec-websocket-key");
+    if key.is_none() {
+        problems.push("Sec-WebSocket-Key absent");
+    }
+    let (Some(key), Some(on_upgrade), true) = (key, on_upgrade, problems.is_empty()) else {
+        if problems.is_empty() {
+            problems.push("Upgrade: websocket attendu");
+        }
+        let detail = format!("WebSocket du noyau : {}", problems.join(" ; "));
+        lock(state).violations.push(detail.clone());
+        return response(400, Some("text/plain"), detail.into_bytes());
+    };
+    let kid = ws
+        .sub
+        .strip_prefix("/api/kernels/")
+        .and_then(|r| r.strip_suffix("/channels"))
+        .unwrap_or_default()
+        .to_owned();
+    let mut s = lock(state);
+    let now = server_now(&s);
+    let conn = s.next_ws_conn;
+    let Some(rt) = s.runtimes.get_mut(ws.runtime_id) else {
+        return response(404, None, Vec::new());
+    };
+    if !token_ok(rt, header_token, now) {
+        return response(404, None, Vec::new());
+    }
+    if !rt.kernels.contains_key(&kid) {
+        return html_404();
+    }
+    s.next_ws_conn += 1;
+    drop(s);
+    let accept = crate::ws::accept_key(key);
+    let st = state.clone();
+    let runtime_id = ws.runtime_id.to_owned();
+    let cut = ws.cut_before_info;
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(up) => kernel_session(st, runtime_id, kid, conn, cut, TokioIo::new(up)).await,
+            Err(e) => tracing::debug!(error = %e, "faux noyau : promotion WebSocket abandonnée"),
+        }
+    });
+    let mut r = response(101, None, Vec::new());
+    let hs = r.headers_mut();
+    hs.insert(
+        hyper::header::UPGRADE,
+        HeaderValue::from_static("websocket"),
+    );
+    hs.insert(
+        hyper::header::CONNECTION,
+        HeaderValue::from_static("Upgrade"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&accept) {
+        hs.insert(hyper::header::SEC_WEBSOCKET_ACCEPT, v);
+    }
+    r
+}
+
+/// Écarts d'un message du client au protocole de messages Jupyter.
+fn message_problems(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in [
+        "msg_id", "msg_type", "session", "username", "date", "version",
+    ] {
+        if !v
+            .pointer(&format!("/header/{k}"))
+            .is_some_and(Value::is_string)
+        {
+            out.push(format!("header.{k} absent ou non textuel"));
+        }
+    }
+    for k in ["parent_header", "metadata", "content"] {
+        if !v.get(k).is_some_and(Value::is_object) {
+            out.push(format!("{k} absent ou non objet"));
+        }
+    }
+    if v.get("channel").and_then(Value::as_str) != Some("shell") {
+        out.push("channel « shell » attendu".to_owned());
+    }
+    if v.pointer("/header/msg_type").and_then(Value::as_str) == Some("execute_request")
+        && !v.pointer("/content/code").is_some_and(Value::is_string)
+    {
+        out.push("execute_request sans content.code".to_owned());
+    }
+    out
+}
+
+/// Message du faux noyau, en réponse à `parent`.
+fn kernel_reply(
+    seq: &mut u64,
+    date: &str,
+    parent: &Value,
+    channel: &str,
+    msg_type: &str,
+    content: &Value,
+) -> String {
+    *seq += 1;
+    let msg_id = format!("faux-noyau-{seq}");
+    json!({
+        "header": {"msg_id": msg_id, "msg_type": msg_type, "username": "faux-noyau", "session": "faux-session", "date": date, "version": "5.3"},
+        "msg_id": msg_id,
+        "msg_type": msg_type,
+        "parent_header": parent,
+        "metadata": {},
+        "content": content,
+        "buffers": [],
+        "channel": channel,
+    })
+    .to_string()
+}
+
+/// Session WebSocket du faux noyau : `kernel_info_reply`, puis chaque
+/// `execute_request` passe par l'[`ExecHandler`] branché. Fermeture
+/// (normale ou coupée) : `GET /api/kernels/{id}` répond 500 pendant
+/// [`KERNEL_GET_500_AFTER_CLOSE`].
+async fn kernel_session<S>(
+    state: Shared,
+    runtime_id: String,
+    kernel_id: String,
+    conn: u64,
+    cut_before_info: bool,
+    io: S,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut ws = ServerWs::new(io);
+    let violation = |d: String| {
+        lock(&state)
+            .violations
+            .push(format!("WebSocket du noyau : {d}"))
+    };
+    let date = format_time(server_now(&lock(&state)));
+    let mut seq = 0_u64;
+    let mut info_done = false;
+    loop {
+        let text = match ws.recv().await {
+            Ok(WsIn::Text(t)) => t,
+            Ok(WsIn::Close) => {
+                if let Err(e) = ws.send_close().await {
+                    tracing::debug!(error = %e, "faux noyau : fermeture non renvoyée");
+                }
+                break;
+            }
+            Ok(WsIn::Eof) => break,
+            Err(v) => {
+                violation(v);
+                break;
+            }
+        };
+        let v: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                violation(format!("message JSON illisible : {e}"));
+                break;
+            }
+        };
+        let problems = message_problems(&v);
+        if !problems.is_empty() {
+            violation(problems.join(" ; "));
+            break;
+        }
+        let msg_type = v
+            .pointer("/header/msg_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let code = v
+            .pointer("/content/code")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        lock(&state).kernel_messages.push(KernelMessage {
+            runtime_id: runtime_id.clone(),
+            kernel_id: kernel_id.clone(),
+            connection: conn,
+            msg_type: msg_type.clone(),
+            code: code.clone(),
+        });
+        let parent = v.get("header").cloned().unwrap_or(Value::Null);
+        let mut out: Vec<String> = Vec::new();
+        let mut reply = |channel: &str, t: &str, content: Value| {
+            out.push(kernel_reply(&mut seq, &date, &parent, channel, t, &content));
+        };
+        match msg_type.as_str() {
+            "kernel_info_request" => {
+                if cut_before_info {
+                    // Coupure avant l'envoi d'`execute_request` (panne
+                    // scriptée) : aucune réponse, aucune fermeture propre.
+                    break;
+                }
+                reply("iopub", "status", json!({"execution_state": "busy"}));
+                reply(
+                    "shell",
+                    "kernel_info_reply",
+                    json!({"status": "ok", "protocol_version": "5.3", "implementation": "ipython", "language_info": {"name": "python"}}),
+                );
+                reply("iopub", "status", json!({"execution_state": "idle"}));
+                info_done = true;
+            }
+            "execute_request" => {
+                if !info_done {
+                    violation(
+                        "execute_request sans kernel_info_reply préalable sur la même connexion (EXF-COL-007)"
+                            .to_owned(),
+                    );
+                    break;
+                }
+                let outcome = {
+                    let mut s = lock(&state);
+                    let handler = s.exec_handler.clone();
+                    handler.and_then(|h| {
+                        s.runtimes.get_mut(&runtime_id).map(|rt| {
+                            h.0.execute(
+                                &ExecRequest {
+                                    runtime_id: &runtime_id,
+                                    kernel_id: &kernel_id,
+                                    code: code.as_deref().unwrap_or_default(),
+                                },
+                                rt,
+                            )
+                        })
+                    })
+                };
+                match outcome {
+                    None => {
+                        violation(
+                            "execute_request sans gestionnaire d'exécution branché".to_owned(),
+                        );
+                        break;
+                    }
+                    Some(ExecOutcome::Replied { output }) => {
+                        reply("iopub", "status", json!({"execution_state": "busy"}));
+                        if !output.is_empty() {
+                            reply("iopub", "stream", json!({"name": "stdout", "text": output}));
+                        }
+                        reply(
+                            "shell",
+                            "execute_reply",
+                            json!({"status": "ok", "execution_count": 1}),
+                        );
+                        reply("iopub", "status", json!({"execution_state": "idle"}));
+                    }
+                    Some(ExecOutcome::RepliedOutputAfterReply { output }) => {
+                        reply("iopub", "status", json!({"execution_state": "busy"}));
+                        reply(
+                            "shell",
+                            "execute_reply",
+                            json!({"status": "ok", "execution_count": 1}),
+                        );
+                        reply("iopub", "stream", json!({"name": "stdout", "text": output}));
+                        reply("iopub", "status", json!({"execution_state": "idle"}));
+                    }
+                    Some(ExecOutcome::Raised { ename, evalue }) => {
+                        reply("iopub", "status", json!({"execution_state": "busy"}));
+                        reply(
+                            "iopub",
+                            "error",
+                            json!({"ename": ename, "evalue": evalue, "traceback": []}),
+                        );
+                        reply(
+                            "shell",
+                            "execute_reply",
+                            json!({"status": "error", "ename": ename, "evalue": evalue, "traceback": [], "execution_count": 1}),
+                        );
+                        reply("iopub", "status", json!({"execution_state": "idle"}));
+                    }
+                    // Coupure après l'envoi : connexion fermée sans réponse.
+                    Some(ExecOutcome::LostAfterSend) => break,
+                    // Aucune réponse, connexion gardée jusqu'à sa fermeture
+                    // par le client (délai expiré après l'envoi).
+                    Some(ExecOutcome::Hung) => {
+                        while let Ok(WsIn::Text(_)) = ws.recv().await {}
+                        break;
+                    }
+                    Some(o @ (ExecOutcome::LostBeforeSend | ExecOutcome::KernelNotFound)) => {
+                        violation(format!(
+                            "issue {o:?} impossible après réception d'execute_request (programmer une panne de KernelChannels)"
+                        ));
+                        break;
+                    }
+                }
+            }
+            other => {
+                violation(format!("message « {other} » non attendu"));
+                break;
+            }
+        }
+        let mut sent = true;
+        for m in &out {
+            if ws.send_text(m).await.is_err() {
+                sent = false;
+                break;
+            }
+        }
+        if !sent {
+            break;
+        }
+    }
+    let mut s = lock(&state);
+    let now = server_now(&s);
+    if let Some(k) = s
+        .runtimes
+        .get_mut(&runtime_id)
+        .and_then(|rt| rt.kernels.get_mut(&kernel_id))
+    {
+        *k = Some(now);
     }
 }
 

@@ -65,6 +65,9 @@ tempfile.workspace = true
 reqwest.workspace = true
 # Journal JSON en mémoire (ENF-SEC-001).
 tracing-subscriber.workspace = true
+# Destination de téléchargement des tests (`DownloadSink`, trait asynchrone
+# du port, jalon 5 lot A).
+async-trait.workspace = true
 
 [lints]
 workspace = true

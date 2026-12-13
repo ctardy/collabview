@@ -35,7 +35,7 @@ const PROMPT_BODY_MAX: usize = 1_048_576;
 
 type R<T> = Result<T, StoreError>;
 
-fn sql(e: &rusqlite::Error) -> StoreError {
+pub(crate) fn sql(e: &rusqlite::Error) -> StoreError {
     map_sqlite(MAIN_FILE, e)
 }
 
@@ -46,7 +46,7 @@ fn not_found(entity: &'static str, id: &str) -> StoreError {
     }
 }
 
-fn invalid(field: &'static str, reason: impl Into<String>) -> StoreError {
+pub(crate) fn invalid(field: &'static str, reason: impl Into<String>) -> StoreError {
     StoreError::InvalidInput {
         field,
         reason: reason.into(),
@@ -144,7 +144,7 @@ fn title_taken(e: StoreError, title: &str) -> StoreError {
 // ---------------------------------------------------------------- curseurs
 
 /// Curseur `<horodatage>|<ulid>` des listes triées par date décroissante.
-fn time_cursor(after: Option<&str>) -> R<Option<(String, String)>> {
+pub(crate) fn time_cursor(after: Option<&str>) -> R<Option<(String, String)>> {
     let Some(raw) = after else { return Ok(None) };
     let bad = || invalid("cursor", "curseur illisible");
     let (ts, id) = raw.split_once('|').ok_or_else(bad)?;
@@ -165,7 +165,11 @@ fn id_cursor(after: Option<&str>) -> R<Option<String>> {
 }
 
 /// Coupe la page à `limit` (la requête en a lu `limit + 1`).
-fn paginate<T>(mut items: Vec<T>, limit: u32, cursor: impl Fn(&T) -> R<String>) -> R<Page<T>> {
+pub(crate) fn paginate<T>(
+    mut items: Vec<T>,
+    limit: u32,
+    cursor: impl Fn(&T) -> R<String>,
+) -> R<Page<T>> {
     let limit = limit as usize;
     let next = if items.len() > limit {
         items.truncate(limit);
@@ -214,7 +218,7 @@ fn project_row(r: &Row<'_>) -> rusqlite::Result<R<Project>> {
     })())
 }
 
-fn stored(field: &'static str, value: &str) -> StoreError {
+pub(crate) fn stored(field: &'static str, value: &str) -> StoreError {
     StoreError::InvalidStoredValue {
         field,
         value: value.to_owned(),
@@ -929,7 +933,7 @@ fn detail_to_json(e: &GuardEvent) -> R<String> {
         .map_err(|e| invalid("guard_event.detail_json", e.to_string()))
 }
 
-fn detail_from_json(raw: &str) -> R<Vec<(&'static str, String)>> {
+pub(crate) fn detail_from_json(raw: &str) -> R<Vec<(&'static str, String)>> {
     let bad = || stored("guard_event.detail_json", raw);
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| bad())?;
     let serde_json::Value::Object(map) = value else {
@@ -1063,7 +1067,7 @@ fn read_closed_at(c: &mut Connection) -> R<Option<UtcDateTime>> {
 
 // ---------------------------------------------------------------- runs
 
-const RUN_COLS: &str = "id, project_id, prompt_id, prompt_version, runtime_id, params_json, state, \
+pub(crate) const RUN_COLS: &str = "id, project_id, prompt_id, prompt_version, runtime_id, params_json, state, \
      failure_reason, exit_code, created_at, started_at, ended_at, output_bytes_seen, \
      output_truncated, output_purged, output_lost, estimated_cu, kind, executor_prompt_id, \
      executor_version";
@@ -1072,7 +1076,7 @@ const RUN_COLS: &str = "id, project_id, prompt_id, prompt_version, runtime_id, p
 /// l'index partiel `run_unfinished` de la migration 0002.
 const UNFINISHED_STATES_SQL: &str = "'pending','uploading','running','collecting','cancelling'";
 
-fn run_row(r: &Row<'_>) -> rusqlite::Result<R<Run>> {
+pub(crate) fn run_row(r: &Row<'_>) -> rusqlite::Result<R<Run>> {
     let id: String = r.get(0)?;
     let project: String = r.get(1)?;
     let prompt: String = r.get(2)?;

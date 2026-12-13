@@ -34,6 +34,13 @@ use crate::project_views::{
     PromptListInput, PromptPage, PromptSaveInput, PromptVersionSummary, PromptVersionView,
     PromptView,
 };
+use crate::run_views::{
+    FailureReasonView, GuardEventPage, GuardEventView, OutputBatch, OutputGapView, OutputLineView,
+    OutputSearchView, PageInput, RunDetailView, RunIdInput, RunKindView, RunListFilter,
+    RunListInput, RunOutputPageInput, RunOutputSearchInput, RunOutputSubscribeInput,
+    RunOutputUnsubscribeInput, RunPage, RunStartInput, RunStateView, RunView, SearchHitView,
+    SubscriptionView,
+};
 use crate::views::{
     AuthStateView, AuthStatus, BalanceView, CatalogGetInput, CatalogView, CheckLineView,
     CheckStatusView, ClientImportOutcome, ClientImportOutput, DoctorReport, EstimateView,
@@ -147,6 +154,29 @@ pub(crate) fn generate() -> Vec<(String, String)> {
         one::<DataExportOutput>(&cfg),
         one::<DeletedItemView>(&cfg),
         one::<DataDeleteOutput>(&cfg),
+        one::<RunStateView>(&cfg),
+        one::<RunKindView>(&cfg),
+        one::<FailureReasonView>(&cfg),
+        one::<RunView>(&cfg),
+        one::<RunDetailView>(&cfg),
+        one::<RunListFilter>(&cfg),
+        one::<RunListInput>(&cfg),
+        one::<RunPage>(&cfg),
+        one::<RunIdInput>(&cfg),
+        one::<RunStartInput>(&cfg),
+        one::<RunOutputPageInput>(&cfg),
+        one::<OutputLineView>(&cfg),
+        one::<OutputGapView>(&cfg),
+        one::<OutputBatch>(&cfg),
+        one::<RunOutputSearchInput>(&cfg),
+        one::<SearchHitView>(&cfg),
+        one::<OutputSearchView>(&cfg),
+        one::<RunOutputSubscribeInput>(&cfg),
+        one::<SubscriptionView>(&cfg),
+        one::<RunOutputUnsubscribeInput>(&cfg),
+        one::<PageInput>(&cfg),
+        one::<GuardEventView>(&cfg),
+        one::<GuardEventPage>(&cfg),
     ]
 }
 

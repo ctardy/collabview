@@ -63,15 +63,38 @@ pub struct RemoteEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlSnippet(pub String);
 
-/// Réponse d'un extrait de contrôle (contenu précisé au jalon 5, ADR-008).
+/// Réponse d'un extrait de contrôle (contenu précisé au jalon 5, lot A :
+/// `execute_reply` du protocole de messages Jupyter, ADR-008).
 ///
 /// N'est **jamais** la vérité sur un lancement ni sur une annulation : elle
 /// se lit dans les fichiers du run (`launch.lock`, `status.json`) par
 /// l'API `contents` (07 §4.1, EXF-RUN-015).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlReply {
-    /// Sortie texte de l'extrait.
+    /// Sortie texte de l'extrait (messages `stream` de `stdout` et
+    /// `stderr`, dans l'ordre de réception).
     pub output: String,
+    /// Statut de `execute_reply` : une exception Python de l'extrait n'est
+    /// pas une erreur de la passerelle (le code a tourné), mais l'appelant
+    /// doit la lire (jamais tenue pour un succès).
+    pub status: ControlStatus,
+}
+
+/// Statut d'un `execute_reply` (protocole de messages Jupyter :
+/// `ok`, `error`, `aborted`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlStatus {
+    /// L'extrait s'est terminé sans exception.
+    Ok,
+    /// L'extrait a levé une exception (`ename`, `evalue` du message).
+    Error {
+        /// Nom de l'exception (ex. `FileExistsError`).
+        ename: String,
+        /// Message de l'exception.
+        evalue: String,
+    },
+    /// Le noyau n'a pas exécuté l'extrait (requête précédente en erreur).
+    Aborted,
 }
 
 /// Identifiant d'un noyau Jupyter (`POST {url}/api/kernels`, champ `id`).
@@ -209,6 +232,19 @@ pub enum GatewayError {
     /// (décision n° 9 du 2026-12-12) : l'appelant crée un nouveau noyau
     /// puis renvoie la commande, ce qui est sûr car rien n'a été envoyé.
     /// Code `RUNTIME_KERNEL_NOT_FOUND`.
+    ///
+    /// Rendue par la passerelle pour un 404 **à corps HTML** (page de
+    /// Jupyter : noyau inconnu) ; un 404 **à corps vide** y est
+    /// [`Self::ProxyTokenRejected`], que le superviseur transforme en
+    /// `KernelNotFound` s'il revient avec un jeton neuf (décision D1 du
+    /// 2026-12-12, 04 §3.1).
+    ///
+    /// **Règle de relance (décision D4 du 2026-12-12)** : classée
+    /// `retryable`, mais la relance passe **toujours** par la recréation du
+    /// noyau (`create_kernel`) puis le renvoi de la commande sur le noyau
+    /// neuf ; jamais par un nouvel `exec_control` sur le même
+    /// [`KernelId`]. Ni la passerelle ni le superviseur ne la relancent
+    /// d'eux-mêmes.
     #[error("noyau introuvable (poignée de main refusée par un 404)")]
     KernelNotFound,
     /// Lecture ou écriture **locale** impossible pendant un transfert

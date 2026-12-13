@@ -323,6 +323,10 @@ error_codes! {
     /// « télécharger de nouveau », journal complet) est en cours : rien
     /// n'est touché, à réessayer (2e revue du lot C ; paramètre `run_id`).
     CollectionInProgress = "COLLECTION_IN_PROGRESS",
+    // --- Jalon 5, lot D : lancement (décision n° 6 du 2026-12-12) ---
+    /// Exécuteur d'un prompt `text` avec un paramètre requis sans valeur
+    /// par défaut : lancement bloqué (paramètre `param`).
+    ExecutorParamMissing = "EXECUTOR_PARAM_MISSING",
 }
 
 /// Champ `kind` d'`AppError` (02 §4), miroir sérialisable d'[`ErrorKind`].

@@ -476,3 +476,36 @@ fn partial_obs_010_rejections_warn_once_per_kind_without_the_refused_value() {
     assert_eq!(m.rejected_events, 1);
     assert!(text.is_empty(), "{text}");
 }
+
+/// Octets transférés (jalon 5, lot A) : somme par sens, quel que soit le
+/// niveau de journal ; un sens hors de `upload`/`download` ou un événement
+/// sans `bytes` est refusé, jamais compté.
+#[test]
+fn partial_obs_010_transferred_bytes_are_summed_by_direction() {
+    let (m, _) = run(LogLevel::Error, |_| {
+        for (direction, bytes) in [("upload", 8_u64), ("upload", 4), ("download", 5)] {
+            tracing::debug!(
+                metric = "transfer",
+                op = "contents_put_chunk",
+                direction,
+                bytes,
+                "octets transférés"
+            );
+        }
+        tracing::debug!(
+            metric = "transfer",
+            op = "contents_put_chunk",
+            direction = "sideways",
+            bytes = 1_u64,
+            "octets transférés"
+        );
+        tracing::debug!(
+            metric = "transfer",
+            op = "contents_put_chunk",
+            direction = "upload",
+            "octets transférés"
+        );
+    });
+    assert_eq!(m.transferred_bytes, map([("upload", 12), ("download", 5)]));
+    assert_eq!(m.rejected_events, 2);
+}

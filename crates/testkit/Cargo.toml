@@ -20,8 +20,9 @@ test-fakes = ["dep:sha2", "dep:form_urlencoded"]
 collabview-core.workspace = true
 # Implémentation du port asynchrone `TokenProvider` (02 §2).
 async-trait.workspace = true
-# Serveur local du faux Colab : écoute TCP, tâches, verrous, délais simulés.
-tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+# Serveur local du faux Colab : écoute TCP, tâches, verrous, délais simulés ;
+# "io-util" : trames de la WebSocket du faux noyau (jalon 5, lot A).
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "io-util"] }
 # Serveur HTTP/1.1 du faux Colab (04 §8).
 hyper.workspace = true
 # `TokioIo` : flux tokio vers hyper.
@@ -42,10 +43,17 @@ httpdate.workspace = true
 tracing.workspace = true
 # Registre et couche de capture des journaux.
 tracing-subscriber.workspace = true
+# `Sec-WebSocket-Accept` de la poignée de main du faux noyau (RFC 6455
+# §4.2.2, jalon 5, lot A).
+sha1.workspace = true
 # Faux OAuth : vérification PKCE S256 (base64url(SHA-256(verifier))).
 sha2 = { workspace = true, optional = true }
 # Faux OAuth : formulaires du point de jeton et de révocation.
 form_urlencoded = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Tests asynchrones du tramage WebSocket : "macros" (`#[tokio::test]`).
+tokio = { workspace = true, features = ["macros", "rt", "io-util"] }
 
 [lints]
 workspace = true

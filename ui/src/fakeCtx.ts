@@ -5,6 +5,7 @@ import { createEvents, type Listen } from "./events";
 import type { Lang } from "./i18n/i18n";
 import { IpcError, type Api, type Commands } from "./ipc/ipc";
 import type { AppError } from "./ipc/generated/AppError";
+import type { OutputBatch } from "./ipc/generated/OutputBatch";
 import { createCtx, initialState, type AppState, type Ctx } from "./state";
 import { createStore } from "./store";
 
@@ -18,6 +19,8 @@ export interface FakeCtx {
   /** Émet un événement Tauri simulé. */
   emit(event: string, payload: unknown): void;
   copied: string[];
+  /** Pousse un lot dans chaque canal de sortie créé. */
+  output(batch: OutputBatch): void;
 }
 
 /** Erreur de commande. */
@@ -50,6 +53,7 @@ export function fakeCtx(handlers: Handlers, lang: Lang = "fr", now = Date.UTC(20
     return Promise.resolve(out as never);
   };
   const copied: string[] = [];
+  const channels: ((b: OutputBatch) => void)[] = [];
   const store = createStore<AppState>(initialState(lang));
   const ctx = createCtx(store, {
     api,
@@ -61,11 +65,21 @@ export function fakeCtx(handlers: Handlers, lang: Lang = "fr", now = Date.UTC(20
       },
     },
     now: () => now,
+    channel: (onBatch) => {
+      channels.push(onBatch);
+      return { fake: channels.length };
+    },
+    frame: (cb) => {
+      setTimeout(cb, 0);
+    },
   });
   return {
     ctx,
     calls,
     copied,
+    output: (batch) => {
+      for (const c of channels) c(batch);
+    },
     emit: (event, payload) => {
       for (const h of listeners.get(event) ?? []) h({ payload });
     },

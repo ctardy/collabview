@@ -2,7 +2,7 @@
   "_about": [
     "Contrat Jupyter OBSERVÉ à travers le proxy Colab (04 §8, ENF-COL-012).",
     "Il n'existe pas de contrat machine officiel pour le proxy. Ce fichier est reconstitué au lot 1b à partir des constats consignés au jalon 0 : colab-dashboard/CONNAISSANCES.md (section « Serveur Jupyter du runtime ») et colab-dashboard/validation/jalon-0-resultats.md (EXF-VAL-006). Les réponses brutes anonymisées sont conservées hors du dépôt : elles ne sont pas recopiées ici.",
-    "Seules les requêtes utilisées par le client au jalon 1 figurent ici. Le noyau (POST /api/kernels, WebSocket) arrive au jalon 5.",
+    "Requêtes du jalon 1, plus le noyau au jalon 5, lot A (POST /api/kernels, WebSocket des canaux, GET /api/kernels/{id} servi par le faux runtime seulement : le client ne l'appelle jamais). `path_pattern` : `*` vaut un segment.",
     "Le faux runtime de collabview-testkit lit ce fichier : toute requête du client qui s'en écarte est une violation qui fait échouer le test."
   ],
   "observed_on": "2026-12-11",
@@ -61,11 +61,44 @@
         "Range": "bytes=<début>-<fin>"
       },
       "observed": "Range: bytes=2-5 → 206 et les octets demandés ; en-tête Content-Range non relevé"
+    },
+    {
+      "id": "kernels_create",
+      "method": "POST",
+      "path": "/api/kernels",
+      "body": "json",
+      "body_fields": {
+        "required": ["name"],
+        "allowed": ["name"]
+      },
+      "observed": "standard Jupyter (201, modèle {id, name, last_activity, execution_state, connections}) ; noyau par défaut python3 (GET /api/kernelspecs, EXF-VAL-006) ; création suivie d'une connexion WebSocket réussie (diag-ws, CONNAISSANCES)"
+    },
+    {
+      "id": "kernel_get",
+      "method": "GET",
+      "path_pattern": "/api/kernels/*",
+      "body": "none",
+      "observed": "500 juste après chaque fermeture de WebSocket, réussie ou coupée ; 5 s après une réussite : 200, execution_state idle, connections 0 (diag-exec5). Reste en starting tant qu'aucun client WebSocket n'est connecté (essai CPU n°3). Jamais appelé par le client."
+    },
+    {
+      "id": "kernel_channels",
+      "method": "GET",
+      "path_pattern": "/api/kernels/*/channels",
+      "body": "none",
+      "query": ["colab-runtime-proxy-token"],
+      "websocket": {
+        "subprotocol": "aucun (v1.kernel.websocket.jupyter.org refusé : « Invalid WebSocket Header »)",
+        "token": "en-tête X-Colab-Runtime-Proxy-Token et paramètre colab-runtime-proxy-token (les deux, comme le CLI officiel)",
+        "messages": "protocole JSON par défaut : un objet par trame texte {header, parent_header, metadata, content, channel, buffers} ; kernel_info_request puis execute_request sur le canal shell",
+        "kernel_unknown": "404 (corps HTML de Jupyter, standard)"
+      },
+      "observed": "connexion coupée juste après POST /api/kernels, correcte 3 s plus tard ; kernel_info_reply en 0,1 à 1,4 s ; execute_request coupé de façon intermittente (« Connection to remote host was lost ») ; poignée de main refusée une fois par un 404 à corps vide (diag-ws, diag-exec 1 à 5, essais CPU n°3, 7, 9)"
     }
   ],
   "errors": {
     "file_not_found": "404, corps HTML de Jupyter",
     "proxy_token_missing_or_invalid": "404, corps vide",
-    "status_after_websocket_cuts": "500 observé sur /api/status alors que le noyau répondait (diag-exec3)"
+    "status_after_websocket_cuts": "500 observé sur /api/status alors que le noyau répondait (diag-exec3)",
+    "kernel_get_after_websocket_close": "500 juste après une fermeture de WebSocket (diag-exec5) : jamais un signe de noyau mort"
   }
 }

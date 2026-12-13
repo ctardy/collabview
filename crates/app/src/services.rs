@@ -54,6 +54,7 @@ mod data;
 mod pilot;
 mod privacy;
 mod projects;
+mod runs;
 
 pub use pilot::{CloseDecision, PilotInit, PilotSink};
 pub use privacy::RunCollection;
@@ -334,6 +335,8 @@ pub struct AppServices {
     /// lot C) : faite une fois, au démarrage ou au premier besoin ; toute
     /// collecte l'attend (`privacy::recover_interrupted_collections`).
     collections_recovered: OnceCell<Result<usize, AppError>>,
+    /// Abonnements à la sortie des runs (jalon 5, EXF-IPC-006).
+    outputs: Arc<crate::output_hub::OutputHub>,
 }
 
 /// Verrou de l'état partagé ; empoisonné (panique d'un autre fil) : erreur
@@ -677,6 +680,7 @@ impl AppServices {
             pilot: pilot::PilotCell::new(init.pilot),
             data: data::DataCell::default(),
             collections_recovered: OnceCell::new(),
+            outputs: Arc::new(crate::output_hub::OutputHub::new()),
         })
     }
 
@@ -1361,8 +1365,11 @@ impl AppServices {
         let mut items = self.runtime_views(&book, horizon, cid)?;
         drop(book);
         let (pilot, pilot_error) = self.attach_pilot(&mut items, cid)?;
+        let total = u32::try_from(items.len()).unwrap_or(u32::MAX);
         Ok(RuntimeListView {
             items,
+            next_cursor: None,
+            total,
             fetched_at: epoch_ms(fetched_at),
             stale,
             pilot,

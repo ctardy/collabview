@@ -379,6 +379,71 @@ dd {
   gap: 0.5rem;
 }
 
+/* Runs (jalon 5) : sortie virtualisée (EXF-UI-006). La hauteur d'une
+   ligne (18px) est celle de `ROW_PX` dans `ui/outputView.ts`. La zone de
+   sortie défile horizontalement (exception de WCAG 1.4.10 pour le code). */
+.output {
+  height: 60vh;
+  overflow: auto;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  background: var(--surface);
+  border: 0.0625rem solid var(--border);
+}
+
+.output__bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.out-row {
+  height: 18px;
+  line-height: 18px;
+  white-space: pre;
+  padding: 0 0.5rem;
+}
+
+.out-gap {
+  color: var(--warn);
+  font-style: italic;
+}
+
+.out-row--hit {
+  outline: 0.125rem solid var(--focus);
+  outline-offset: -0.125rem;
+}
+
+.search__hits {
+  max-height: 12rem;
+  overflow: auto;
+}
+
+.search__hit {
+  white-space: pre-wrap;
+  text-align: left;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+a.button {
+  display: inline-block;
+  color: var(--fg);
+  background: var(--surface);
+  border: 0.0625rem solid var(--border);
+  border-radius: 0.25rem;
+  padding: 0.25rem 0.75rem;
+}
+
+[data-dialog="launch-confirm"] {
+  position: fixed;
+  inset: 10vh 10vw auto;
+  max-height: 80vh;
+  overflow: auto;
+  padding: 1rem;
+  background: var(--bg);
+  border: 0.0625rem solid var(--border);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

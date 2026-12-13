@@ -4,6 +4,7 @@
 import type { Events } from "./events";
 import { hasKey, translate, type Lang, type Params } from "./i18n/i18n";
 import { IpcError, type Api } from "./ipc/ipc";
+import { createOutputPort, type MakeChannel, type OutputPort } from "./output";
 import type { AppError } from "./ipc/generated/AppError";
 import type { AppNotice } from "./ipc/generated/AppNotice";
 import type { AuthStatus } from "./ipc/generated/AuthStatus";
@@ -15,6 +16,8 @@ import type { ProjectPage } from "./ipc/generated/ProjectPage";
 import type { PromptDetailView } from "./ipc/generated/PromptDetailView";
 import type { PromptPage } from "./ipc/generated/PromptPage";
 import type { PromptView } from "./ipc/generated/PromptView";
+import type { RunDetailView } from "./ipc/generated/RunDetailView";
+import type { RunPage } from "./ipc/generated/RunPage";
 import type { RuntimeListView } from "./ipc/generated/RuntimeListView";
 import type { Settings } from "./ipc/generated/Settings";
 import type { UsageSummary } from "./ipc/generated/UsageSummary";
@@ -66,6 +69,10 @@ export interface AppState {
   executors: Loadable<readonly PromptView[]>;
   /** `data_status` (Paramètres, écran de récupération). */
   dataStatus: Loadable<DataStatusView>;
+  /** `run_list`, pages déjà chargées mises bout à bout (jalon 5). */
+  runs: Loadable<RunPage>;
+  /** `run_get` du run affiché. */
+  run: Loadable<RunDetailView>;
   /** Une commande a répondu `DB_CORRUPT` (ENF-RES-006) ; remis à `false`
    * seulement par une récupération réussie (`data_recover`). */
   dbCorrupt: boolean;
@@ -84,7 +91,9 @@ export type DataKey =
   | "prompts"
   | "prompt"
   | "executors"
-  | "dataStatus";
+  | "dataStatus"
+  | "runs"
+  | "run";
 
 export function initialState(lang: Lang, theme: ThemeChoice = "system"): AppState {
   return {
@@ -103,6 +112,8 @@ export function initialState(lang: Lang, theme: ThemeChoice = "system"): AppStat
     prompt: IDLE,
     executors: IDLE,
     dataStatus: IDLE,
+    runs: IDLE,
+    run: IDLE,
     dbCorrupt: false,
   };
 }
@@ -121,6 +132,11 @@ export interface Ctx {
   clipboard: Clipboard;
   /** Heure courante (ms UTC) : âge des données (ENF-RES-001). */
   now(): number;
+  /** Sortie en direct des runs (canaux comptés, EXF-UI-008). */
+  output: OutputPort;
+  /** Prochaine image : les lots de sortie reçus entre deux images sont
+   * fusionnés (ENF-PERF-005, ENF-PERF-006). */
+  frame(cb: () => void): void;
 }
 
 export interface CtxDeps {
@@ -128,6 +144,9 @@ export interface CtxDeps {
   events: Events;
   clipboard: Clipboard;
   now: () => number;
+  /** Canal de sortie (`Channel` de Tauri, ou faux en test). */
+  channel: MakeChannel;
+  frame: (cb: () => void) => void;
 }
 
 export function createCtx(store: Store<AppState>, deps: CtxDeps): Ctx {
@@ -145,7 +164,11 @@ export function createCtx(store: Store<AppState>, deps: CtxDeps): Ctx {
     store,
     t: (key, params) => translate(store.get().lang, key, params),
     has: (key) => hasKey(store.get().lang, key),
-    ...deps,
+    events: deps.events,
+    clipboard: deps.clipboard,
+    now: deps.now,
+    frame: deps.frame,
     api,
+    output: createOutputPort(api, deps.channel),
   };
 }

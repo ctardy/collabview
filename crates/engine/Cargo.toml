@@ -42,8 +42,10 @@ fs4.workspace = true
 # Empreinte SHA-256 des fichiers d'entrée référencés (EXF-PRJ-005) et des
 # artefacts téléchargés (EXF-ART-001, EXF-DAT-004).
 sha2.workspace = true
-# `DownloadSink` (port asynchrone de `collabview-core`) implémenté par le
-# fichier `.part` des artefacts (jalon 5, lot C).
+# `DownloadSink` (port asynchrone de `collabview-core`) : implémenté par le
+# fichier `.part` des artefacts (jalon 5, lot C) et par le destinataire
+# compteur du téléchargement rejoué après un 404 à corps vide (lot A) :
+# macro seulement, rien de plus dans le binaire.
 async-trait.workspace = true
 
 [dev-dependencies]

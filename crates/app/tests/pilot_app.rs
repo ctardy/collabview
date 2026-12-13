@@ -1986,6 +1986,9 @@ fn colab_op(route: Route) -> &'static str {
         Route::ContentsPut => "contents_put",
         Route::ContentsDelete => "contents_delete",
         Route::FilesGet => "files_read_range",
+        Route::KernelsCreate => "kernels_create",
+        Route::KernelGet => "kernel_get",
+        Route::KernelChannels => "kernel_ws_connect",
     }
 }
 

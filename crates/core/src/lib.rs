@@ -43,6 +43,7 @@ pub mod expiry;
 pub mod gateway;
 pub mod guard;
 pub mod ids;
+pub mod output;
 pub mod ports;
 pub mod prompt;
 pub mod reconcile;

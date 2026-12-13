@@ -715,6 +715,7 @@ mod tests {
             ("confirm.sensitive_upload", p(&["name"])),
             ("confirm.db_restore", p(&["backup", "taken_at"])),
             ("confirm.db_start_empty", p(&[])),
+            ("confirm.run_upload_sensitive", p(&["name", "files"])),
             (
                 "confirm.data_delete_all",
                 p(&[

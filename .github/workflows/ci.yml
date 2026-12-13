@@ -217,7 +217,10 @@ jobs:
 
   # Le binaire release ne doit jamais contenir les doublures de test.
   # Windows : seule cible livrée pour le moment (00-index §9).
-  # req: ENF-TST-004
+  # Le même build mesure la taille des binaires publiés (ENF-PERF-003,
+  # budget de docs/perf-budgets.md : ≤ 20 Mio chacun, échec au-delà ;
+  # contrôle avancé du jalon 7 au jalon 5, lot A, décision du 2026-12-13).
+  # req: ENF-TST-004, ENF-PERF-003
   release-features:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
@@ -241,6 +244,19 @@ jobs:
           npm run build
       - name: Build release
         run: cargo build --release --locked -p collabview-cli -p collabview-app
+      - name: Taille des binaires release (ENF-PERF-003, ≤ 20 Mio chacun)
+        shell: bash
+        run: |
+          set -euo pipefail
+          max=$((20 * 1024 * 1024))
+          for bin in collabview-app collabview-cli; do
+            size=$(stat -c %s "target/release/$bin.exe")
+            echo "$bin.exe : $size octets (budget $max)"
+            if [ "$size" -gt "$max" ]; then
+              echo "::error::$bin.exe dépasse le budget ENF-PERF-003 : $size > $max octets"
+              exit 1
+            fi
+          done
       - name: Absence de la fonctionnalité test-fakes
         shell: bash
         # Arêtes normales et de build seulement : les dev-dependencies
@@ -273,6 +289,33 @@ jobs:
             echo "::error::le binaire release accepte --test-vault (code $code)"
             exit 1
           fi
+
+  # Banc de débit des transferts (ENF-PERF-008, 11 §2) sur le runner, qui est
+  # la référence de 11 §1 : faux Colab local contre `curl.exe` (fourni par
+  # Windows), fichier de 512 Mio, médiane de 5 ; échec sous 0,80 du débit de
+  # `curl`, en envoi comme en téléchargement. Besoins : ~700 Mo de disque
+  # temporaire, 512 Mio de mémoire, 4 processeurs logiques (type du runner
+  # affiché avant la mesure, 11 §1).
+  # req: ENF-PERF-008
+  perf-transfer:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branche stable, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Banc ENF-PERF-008 (512 Mio, contre curl)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner : $RUNNER_OS, image ${ImageOS:-inconnue} ${ImageVersion:-inconnue}, ${NUMBER_OF_PROCESSORS:-?} processeurs logiques"
+          curl.exe --version | head -n 1
+          cargo test --release --locked -p collabview-colab --test perf_transfer -- --ignored --nocapture --test-threads=1
 
   # Artefact « release instrumenté » : profil release avec test-fakes, nom
   # distinct, bandeau « build de test » permanent ; les e2e tournent sur cet

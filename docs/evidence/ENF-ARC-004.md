@@ -60,6 +60,33 @@ Constats :
 
 Résultat : conforme. Aucune objection ouverte.
 
+## 2 bis. Revue du 2026-12-12 (jalon 5, lot A, WebSocket du noyau)
+
+Besoin : client WebSocket pour l'exécution de contrôle (EXF-COL-007, 04
+§3.1). Options comparées sur `Cargo.lock` :
+
+- `tokio-tungstenite` / `tungstenite` : absents du verrou ; ajouteraient une
+  seconde pile de poignée de main HTTP et leurs dépendances (`http`, `sha1`,
+  `rand`, `utf-8`, …), en double de `reqwest`/`hyper`.
+- **Retenu** : poignée de main par `reqwest::Response::upgrade()` (HTTP/1.1,
+  déjà dans le binaire, aucune fonctionnalité ajoutée) et trame RFC 6455
+  minimale écrite dans `collabview-colab` (`jupyter_ws.rs`). Seule crate
+  nouvelle : **`sha1` 0.11.0**, `default-features = false` (clé
+  d'acceptation `Sec-WebSocket-Accept`), dont les dépendances (`digest`,
+  `cfg-if`, `cpufeatures`) sont déjà tirées par `sha2` 0.11.3.
+
+Autres ajouts du lot, sans crate nouvelle au verrou : `bytes` et `getrandom`
+dans `collabview-colab` (corps sans copie à chaque relance ; clé et masques
+de trame), `sha1` et `tokio/io-util` dans `collabview-testkit` (WebSocket du
+faux noyau), `async-trait` en dépendance de développement de
+`collabview-cli` (destination de téléchargement des tests), `async-trait`
+en dépendance de `collabview-engine` (destination compteur du rejeu d'un
+téléchargement partiel, ajout de la relecture du 2026-12-13 ; macro
+procédurale déjà au verrou, rien de plus dans le binaire). Chaque
+déclaration est commentée ; `cargo xtask check-arch` vert.
+
+Résultat : conforme. Aucune objection ouverte.
+
 ## 3. Comment refaire cette revue
 
 À chaque ajout ou changement de dépendance : `cargo xtask check-arch` (vert
