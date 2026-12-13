@@ -670,9 +670,14 @@ async fn partial_run_004_page_is_cleaned_text_never_markup() {
 }
 
 // ------------------------------------------------------------ EXF-IPC-004
+//
+// Preuve partielle (`partial_ipc_004_*`) : runs et `GuardEvent` paginés
+// par les services ; le critère complet exige aussi les artefacts (lot C)
+// et le service `runtime_list` sur un faux Colab (seul le découpage en
+// pages est testé, `services/runs.rs`).
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_ipc_004_run_list_250_runs_in_three_pages_filtered_and_bounded() {
+async fn partial_ipc_004_run_list_250_runs_in_three_pages_filtered_and_bounded() {
     let w = World::new();
     let store = w.open_store().await;
     let s = w.seed(&store, "{}", "print(1)").await;
@@ -783,7 +788,7 @@ async fn exf_ipc_004_run_list_250_runs_in_three_pages_filtered_and_bounded() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_ipc_004_guard_event_list_250_events_in_three_pages() {
+async fn partial_ipc_004_guard_event_list_250_events_in_three_pages() {
     let w = World::new();
     let store = w.open_store().await;
     for i in 0..250u32 {
@@ -1179,7 +1184,7 @@ fn p95(mut v: Vec<f64>) -> f64 {
     v[((v.len() as f64) * 0.95).ceil() as usize - 1]
 }
 
-/// ENF-PERF-005 (banc, `docs/evidence/ENF-PERF-005.md`) : 120 Mio écrits
+/// ENF-PERF-005 (banc, `docs/evidence/ENF-PERF-005.partial.md`) : 120 Mio écrits
 /// à 2 Mio/s pendant 60 s par l'écrivain de la sortie (`record_output`,
 /// celui du suivi des runs du lot B), plafond de 10 Mio, un abonné lent →
 /// 10 Mio conservés, un seul trou cohérent, lots fusionnés, mémoire stable

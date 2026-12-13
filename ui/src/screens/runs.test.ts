@@ -17,6 +17,7 @@ import type { RunDetailView } from "../ipc/generated/RunDetailView";
 import type { RunView } from "../ipc/generated/RunView";
 import type { RuntimeListView } from "../ipc/generated/RuntimeListView";
 import type { RuntimeView } from "../ipc/generated/RuntimeView";
+import { IpcError } from "../ipc/ipc";
 import type { RouteProps } from "../router";
 import type { Ctx } from "../state";
 import { MAX_DOM_ROWS } from "../ui/outputView";
@@ -272,6 +273,68 @@ describe("Recherche dans la sortie", () => {
     key("Enter", true);
     await settle();
     expect(host.querySelector(".out-row--hit")?.textContent).toBe("@32");
+  });
+
+  test("partial_ui_009_a_stale_search_answer_never_replaces_a_newer_one", async () => {
+    // Saut vers une occurrence : la page de la 2e occurrence répond après
+    // celle de la 1re, demandée ensuite ; recherche abandonnée qui échoue
+    // après la suivante : son erreur ne s'affiche pas.
+    let releaseJump: (b: OutputBatch) => void = () => undefined;
+    let failSearch: (e: unknown) => void = () => undefined;
+    let jumps = 0;
+    let searches = 0;
+    const f = fakeCtx(
+      {
+        ...runHandlers,
+        run_output_search: (i) => {
+          searches += 1;
+          if (i.query === "lent")
+            return new Promise((_, reject) => {
+              failSearch = reject;
+            }) as never;
+          return { hits: [{ offset: 0, line: "a x" }, { offset: 32, line: "b x" }], next_cursor: null };
+        },
+        run_output_page: (i) => {
+          jumps += 1;
+          const page = batch([{ offset: i.from_offset, text: `@${i.from_offset}`, complete: true }]);
+          if (i.from_offset === 32)
+            return new Promise<OutputBatch>((r) => {
+              releaseJump = r;
+            }) as never;
+          return page;
+        },
+      },
+      "fr",
+      NOW,
+    );
+    const { host } = screen(f, runsScreen, ["runs", RID]);
+    await settle();
+    const input = host.querySelector<HTMLInputElement>("#run-search")!;
+    input.value = "x";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+    expect(host.querySelector(".out-row--hit")?.textContent).toBe("@0");
+    const hits = (): HTMLButtonElement[] => [...host.querySelectorAll<HTMLButtonElement>(".search__hit")];
+    hits()[1]?.click();
+    hits()[0]?.click();
+    await settle();
+    expect(jumps).toBe(3);
+    releaseJump(batch([{ offset: 32, text: "@32", complete: true }]));
+    await settle();
+    expect(host.querySelector(".out-row--hit")?.textContent).toBe("@0");
+    expect(hits()[0]?.getAttribute("aria-current")).toBe("true");
+    expect(host.querySelector('[data-region="search-status"]')?.textContent).toBe(t("run.search.at", { n: "1", total: "2" }));
+
+    input.value = "lent";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    input.value = "x";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+    expect(searches).toBe(3);
+    failSearch(new IpcError(appError("UNREGISTERED_ERROR")));
+    await settle();
+    expect(host.querySelector(".form-status")?.textContent).toBe("");
+    expect(host.querySelector(".out-row--hit")?.textContent).toBe("@0");
   });
 });
 

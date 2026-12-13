@@ -1021,9 +1021,12 @@ async fn exf_prm_003_prompt_save_refuses_a_non_utf8_encoding_declaration() {
 }
 
 // ------------------------------------------------------------ EXF-IPC-004
+//
+// Volet du jalon 4 (projets et prompts) : preuve partielle du critère
+// complet exigé au jalon 5 (runs, artefacts, runtimes, `GuardEvent`).
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exf_ipc_004_projects_and_prompts_250_items_in_3_pages_and_limit_101_refused() {
+async fn partial_ipc_004_projects_and_prompts_250_items_in_3_pages_and_limit_101_refused() {
     let w = World::new();
     let app = w.launch();
     let mut created = BTreeSet::new();

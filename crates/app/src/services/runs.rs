@@ -794,10 +794,11 @@ fn poisoned(detail: &str, cid: &str) -> AppError {
 mod tests {
     use super::*;
 
-    /// EXF-IPC-004 : `runtime_list` découpé en pages par identifiant, sans
-    /// trou ni doublon ; limite hors de 1 à 100 refusée.
+    /// EXF-IPC-004 (partiel) : découpage en pages par identifiant de
+    /// `runtime_list`, sans trou ni doublon ; limite hors de 1 à 100
+    /// refusée. Le service lui-même (faux Colab) n'est pas encore exercé.
     #[test]
-    fn exf_ipc_004_runtime_list_pages_by_id_without_gaps() {
+    fn partial_ipc_004_runtime_list_pages_by_id_without_gaps() {
         let all: Vec<String> = (0..250)
             .rev()
             .map(|i| format!("cv-abcdefgh-{i:026}"))

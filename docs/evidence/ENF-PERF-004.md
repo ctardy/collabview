@@ -73,7 +73,8 @@ toutes les 50 ms.
 | p95 | **4,1 ms** | 50 ms | tenu |
 | maximum | 113,7 ms | — | un pic isolé |
 
-Partiel : la mesure exigée est faite dans la webview (comme au §1) ; elle
-demande l'écriture de sortie réelle d'un run, livrée avec le lot B, et
-l'artefact release instrumenté. Le surcoût de l'IPC mesuré au §1 est de
+Partiel (arbitrage du lot D) : au lot D, la latence pendant l'écriture est
+mesurée **côté services** ; elle sera **remesurée dans la webview au lot
+B** (comme au §1), avec l'écriture de sortie réelle d'un run et l'artefact
+release instrumenté. Jusque-là, cette partie du critère n'est pas prouvée. Le surcoût de l'IPC mesuré au §1 est de
 l'ordre de 3 à 5 ms.

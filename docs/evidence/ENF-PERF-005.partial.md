@@ -1,4 +1,9 @@
-# ENF-PERF-005 : sortie en direct à 2 Mio/s (jalon 5, lot D)
+# ENF-PERF-005 : sortie en direct à 2 Mio/s (jalon 5, lot D) — preuve **partielle**
+
+> Fichier `ENF-PERF-005.partial.md` : la matrice de traçabilité
+> (`cargo xtask traceability`) l'affiche comme preuve partielle, jamais
+> comme preuve. Le banc de bout en bout du lot B le remplacera par
+> `ENF-PERF-005.md`.
 
 Exigence (11 §2) : 2 Mio/s soutenus pendant 60 s sans perte jusqu'au
 plafond de conservation ; au-delà, troncature d'EXF-RUN-014 ; pas de
@@ -28,7 +33,9 @@ l'application (`AppServices::record_output`, celui qu'appellera le suivi
 des runs), pas encore lue dans `output.log` d'un faux Colab : la lecture
 incrémentale du runtime et le lancement arrivent au **lot B**. Le banc
 doit être rejoué alors, de bout en bout (faux Colab → base → canal →
-webview).
+webview). Les commandes locales mesurées pendant l'écriture (ENF-PERF-004)
+le sont côté services ; elles seront remesurées dans la webview au lot B
+(`ENF-PERF-004.md` §4).
 
 ## 2. Méthode
 

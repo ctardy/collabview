@@ -13,7 +13,7 @@
 // Le texte de la sortie est non fiable : il ne passe que par
 // `textContent` (EXF-RUN-004, ENF-UIS-003).
 import { Disposer, type Component } from "../component";
-import { loadProject, loadPrompt, loadRun, loadRuns, loadRuntimes } from "../data";
+import { latestOnly, loadProject, loadPrompt, loadRun, loadRuns, loadRuntimes } from "../data";
 import { formatDateTime, formatNumber } from "../i18n/format";
 import type { OutputBatch } from "../ipc/generated/OutputBatch";
 import type { RunStateView } from "../ipc/generated/RunStateView";
@@ -221,7 +221,10 @@ function runDetail(ctx: Ctx, d: Disposer, root: HTMLElement, runId: string): voi
   d.listen(live, "click", backToLive);
 
   let search: Search | null = null;
-  const generation = { n: 0 };
+  // Seule la réponse de la dernière demande (page d'occurrences ou saut)
+  // est affichée : une réponse plus ancienne arrivée après est ignorée,
+  // erreur comprise (même règle que `load`).
+  const nextSearch = latestOnly();
   const announce = (): void => {
     if (search === null) return;
     const total = search.hits.length;
@@ -247,13 +250,13 @@ function runDetail(ctx: Ctx, d: Disposer, root: HTMLElement, runId: string): voi
   const goTo = async (i: number): Promise<void> => {
     const s = search;
     if (s === null) return;
-    const mine = generation.n;
     const hit = s.hits[i];
     if (hit === undefined) return;
-    s.at = i;
+    const latest = nextSearch();
     try {
       const page = await ctx.api("run_output_page", { run_id: runId, from_offset: hit.offset, max_bytes: JUMP_BYTES });
-      if (mine !== generation.n || disposed) return;
+      if (!latest() || disposed) return;
+      s.at = i;
       const m = new OutputModel();
       m.apply(page);
       jumped = true;
@@ -263,27 +266,26 @@ function runDetail(ctx: Ctx, d: Disposer, root: HTMLElement, runId: string): voi
       renderHits();
       announce();
     } catch (e: unknown) {
-      status.fail(e);
+      if (latest() && !disposed) status.fail(e);
     }
   };
   const fetchHits = async (cursor: string | null): Promise<boolean> => {
     const s = search;
     if (s === null) return false;
-    const mine = generation.n;
+    const latest = nextSearch();
     try {
       const page = await ctx.api("run_output_search", { run_id: runId, query: s.query, case_sensitive: s.caseSensitive, cursor });
-      if (mine !== generation.n) return false;
+      if (!latest() || disposed) return false;
       s.hits.push(...page.hits);
       s.next = page.next_cursor;
       return true;
     } catch (e: unknown) {
-      status.fail(e);
+      if (latest() && !disposed) status.fail(e);
       return false;
     }
   };
   const start = async (): Promise<void> => {
     status.clear();
-    generation.n += 1;
     search = { query: input.value, caseSensitive: caseBox.checked, hits: [], next: null, at: 0 };
     if (!(await fetchHits(null))) return;
     renderHits();
